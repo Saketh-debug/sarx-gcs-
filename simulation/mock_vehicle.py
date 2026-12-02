@@ -104,8 +104,11 @@ class MockVehicle:
                         self.mode_id = 9
                         print("[vehicle] Touchdown! Disarmed.")
                         continue
-                elif self.is_flying and self.alt < self.target_alt:
-                    self.alt = min(self.target_alt, self.alt + climb_mps * dt)
+                elif self.is_flying and abs(self.alt - self.target_alt) > 0.05:
+                    if self.alt < self.target_alt:
+                        self.alt = min(self.target_alt, self.alt + climb_mps * dt)
+                    else:
+                        self.alt = max(self.target_alt, self.alt - descend_mps * dt)
 
                 # Horizontal physics
                 if self.is_flying and not self.is_landing:
@@ -211,11 +214,10 @@ class MockVehicle:
                 if mtype == "TUNNEL" and msg.payload_type == mc.TUNNEL_PAYLOAD_TYPE:
                     fwd_bytes = msg.get_msgbuf()
                     src_comp = msg.get_srcComponent()
-                    print(f"[mock_vehicle] TUNNEL from {addr} (src_comp={src_comp}) -> relaying", flush=True)
-                    if src_comp == 190 or addr[1] == self.ground_addr[1]:
+                    if src_comp == 190:
                         # Received from ground router (comp 190) -> relay to autonomy
                         self.sock.sendto(fwd_bytes, self.autonomy_addr)
-                    else:
+                    elif src_comp == 191:
                         # Received from autonomy (comp 191) -> relay to ground router
                         self.sock.sendto(fwd_bytes, self.ground_addr)
                     continue

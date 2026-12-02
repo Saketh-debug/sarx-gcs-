@@ -50,13 +50,14 @@ class Router:
 
         self.ui_outbox: "queue.Queue[dict]" = queue.Queue()      # JSON -> web UI
         self.mission_inbox: "queue.Queue[list]" = queue.Queue()  # waypoints <- web UI
-        self.command_inbox: "queue.Queue[int]" = queue.Queue()   # cmd id <- web UI
+        self.command_inbox: "queue.Queue[tuple[int, float]]" = queue.Queue()   # (cmd_id, param) <- web UI
         self._last_pos_push = 0.0
         self._last_gps_push = 0.0
         self._last_sys_push = 0.0
         self._last_att_push = 0.0
         self._last_stats_push = 0.0
         self._last_hb_time = 0.0
+        self._last_pi_time = 0.0
         self._packet_count = 0
         self._last_packet_count = 0
         self._last_stats_time = time.time()
@@ -98,6 +99,9 @@ class Router:
             elif mtype == "HEARTBEAT":
                 if getattr(msg, "type", None) != mavutil.mavlink.MAV_TYPE_GCS:
                     self._last_hb_time = now
+                    if not getattr(self, "_seen_hb", False):
+                        self._seen_hb = True
+                        print(f"[router] vehicle heartbeat detected on link! Mode: {mavutil.mode_string_v10(msg)}")
                     self.ui_outbox.put({
                         "kind": "heartbeat",
                         "armed": bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED),
@@ -142,6 +146,15 @@ class Router:
                     "noise": getattr(msg, "noise", 0),
                     "remnoise": getattr(msg, "remnoise", 0),
                 })
+            elif mtype == "STATUSTEXT":
+                raw_text = msg.text.decode("utf-8", errors="ignore") if isinstance(msg.text, bytes) else str(msg.text)
+                clean_text = raw_text.rstrip("\x00").strip()
+                if clean_text:
+                    self.ui_outbox.put({
+                        "kind": "statustext",
+                        "severity": getattr(msg, "severity", 6),
+                        "text": clean_text,
+                    })
             elif mtype == "TUNNEL" and msg.payload_type == mc.TUNNEL_PAYLOAD_TYPE:
                 self._handle_tunnel(bytes(msg.payload[:msg.payload_length]))
 
@@ -154,17 +167,23 @@ class Router:
                 self._last_stats_time = now
                 self._last_packet_count = self._packet_count
                 hb_age = round(now - self._last_hb_time, 1) if self._last_hb_time > 0 else None
+                pi_age = round(now - self._last_pi_time, 1) if self._last_pi_time > 0 else None
+                pi_online = (now - self._last_pi_time) < 3.5 if self._last_pi_time > 0 else False
                 self.ui_outbox.put({
                     "kind": "link_stats",
                     "rate_hz": rate_hz,
                     "total_packets": self._packet_count,
                     "hb_age": hb_age,
+                    "pi_online": pi_online,
+                    "pi_age": pi_age,
                 })
 
     def _handle_tunnel(self, payload: bytes) -> None:
         frame = mc.parse_frame(payload)
         if frame is None:
             return
+        if frame["type"] in (mc.MSG_ACK, mc.MSG_NACK, mc.MSG_STATUS, mc.MSG_PONG):
+            self._last_pi_time = time.time()
         if frame["type"] == mc.MSG_ACK:
             count, crc = frame["data"][0], int.from_bytes(frame["data"][1:3], "little")
             self.ui_outbox.put({"kind": "ack", "ok": True, "count": count, "crc": crc})
@@ -193,6 +212,9 @@ class Router:
                 continue
             if msg is None or msg.get_type() == "BAD_DATA":
                 continue
+            if not getattr(self, "_seen_mp", False):
+                self._seen_mp = True
+                print(f"[router] Mission Planner connected via UDP! Uplink active.")
             try:
                 self.link.write(msg.get_msgbuf())  # uplink from MP to the vehicle
             except Exception:
@@ -203,18 +225,20 @@ class Router:
             try:
                 waypoints = self.mission_inbox.get(timeout=0.5)
             except queue.Empty:
-                waypoints = None
-            if waypoints is not None:
-                self._send_mission(waypoints)
+                continue
+            self._send_mission(waypoints)
+
+    def _pump_commands(self) -> None:
+        while self._running:
             try:
-                item = self.command_inbox.get_nowait()
-                if isinstance(item, tuple):
-                    cmd_id, alt = item
-                else:
-                    cmd_id, alt = item, 0.0
-                self._send_command(cmd_id, alt)
+                item = self.command_inbox.get(timeout=0.5)
             except queue.Empty:
-                pass
+                continue
+            if isinstance(item, tuple):
+                cmd_id, alt = item
+            else:
+                cmd_id, alt = item, 0.0
+            self._send_command(cmd_id, alt)
 
     def _send_command(self, cmd_id: int, alt: float = 0.0) -> None:
         payload = mc.make_cmd(cmd_id, alt)
@@ -233,7 +257,7 @@ class Router:
             time.sleep(0.05)  # gentle spacing for the lossy ESP-NOW link
 
     def start_threads(self) -> None:
-        for fn in (self._pump_link, self._pump_mp, self._pump_mission):
+        for fn in (self._pump_link, self._pump_mp, self._pump_mission, self._pump_commands):
             threading.Thread(target=fn, daemon=True).start()
 
     def stop(self) -> None:
@@ -261,6 +285,8 @@ async def ws_handler(websocket, router: Router):
                     "abort": mc.CMD_ABORT,
                     "takeoff": mc.CMD_TAKEOFF,
                     "land": mc.CMD_LAND,
+                    "arm": mc.CMD_ARM,
+                    "disarm": mc.CMD_DISARM,
                 }
                 cmd_id = cmd_map.get(msg.get("cmd"))
                 if cmd_id is not None:

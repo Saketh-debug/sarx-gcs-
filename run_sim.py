@@ -68,7 +68,7 @@ def main():
     print("[launcher] (2/4) Launching Ground Router (udpin:14551 -> WS:8080)...")
     p_router = subprocess.Popen(
         [VENV_PYTHON, os.path.join(ROOT, "ground", "router", "ground_router.py"),
-         "--link", "udpin:127.0.0.1:14551"],
+         "--link", "udpin:127.0.0.1:14551", "--mp-udp", "127.0.0.1:14559"],
         cwd=ROOT
     )
     PROCS.append(p_router)

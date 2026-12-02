@@ -18,6 +18,11 @@ extern "C" {
 // ---- Command Types carried by MSG_CMD ----
 #define CMD_START   1
 #define CMD_ABORT   2
+#define CMD_TAKEOFF 3
+#define CMD_LAND    4
+#define CMD_PING    5
+#define CMD_ARM     6
+#define CMD_DISARM  7
 
 // ---- MAVLink TUNNEL Parameters ----
 #define TUNNEL_PAYLOAD_TYPE 38501

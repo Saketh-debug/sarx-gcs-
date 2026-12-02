@@ -1,40 +1,74 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 
-export default function MissionControls({ waypoints, connected, send, ackOk }) {
+export default function MissionControls({ waypoints, connected, piOnline, heartbeat, position, send, ackOk }) {
   const [sent, setSent] = useState(false)
   const [takeoffAlt, setTakeoffAlt] = useState(15)
-  const canTransmit = connected && waypoints.length >= 1
+  const isArmed = Boolean(heartbeat?.armed)
+  const isAirborne = Boolean(isArmed && (position?.alt ?? 0) >= 1.5)
+  const canTransmit = connected && piOnline && waypoints.length >= 1
+  const canStart = sent && Boolean(ackOk) && isArmed
+
+  // Reset sent flag whenever the waypoint list changes so stale ACKs can't start an edited mission
+  useEffect(() => {
+    setSent(false)
+  }, [waypoints])
 
   const transmit = () => {
     if (send({ kind: 'mission', waypoints })) setSent(true)
   }
-  const start = () => send({ kind: 'command', cmd: 'start' })
+  const start = () => send({ kind: 'command', cmd: 'start', alt: Number(takeoffAlt) })
   const abort = () => send({ kind: 'command', cmd: 'abort' })
   const takeoff = () => send({ kind: 'command', cmd: 'takeoff', alt: Number(takeoffAlt) })
   const land = () => send({ kind: 'command', cmd: 'land' })
+  const arm = () => send({ kind: 'command', cmd: 'arm' })
+  const disarm = () => send({ kind: 'command', cmd: 'disarm' })
 
   return (
     <div className="panel">
-      <h3>3 · Direct Controls</h3>
+      <h3>3 · Arm / Disarm Safety Gate</h3>
+      <div className="btn-row" style={{ marginTop: 0, marginBottom: '6px' }}>
+        <button
+          className="btn small"
+          style={{ background: '#b8860b', color: '#fff' }}
+          disabled={!connected || !piOnline || isArmed || isAirborne}
+          onClick={arm}
+          title="Arm motors on the ground (required before Start Mission; props off for bench testing)"
+        >
+          ⚡ Arm
+        </button>
+        <button
+          className="btn stop small"
+          disabled={!connected || !piOnline || !isArmed || isAirborne}
+          onClick={disarm}
+          title="Disarm motors while on the ground"
+        >
+          🛑 Disarm
+        </button>
+      </div>
+      <p className="hint small" style={{ marginBottom: '12px' }}>
+        Two-step safety: click <b>Arm</b> on the ground before <b>Start Mission</b> (props off for bench test).
+      </p>
+
+      <h3>4 · Direct Flight Controls</h3>
       <div className="alt-row" style={{ marginBottom: '8px' }}>
         <label>Takeoff Alt (m)
           <input type="number" min="1" max="120" value={takeoffAlt}
             onChange={(e) => setTakeoffAlt(Number(e.target.value))} />
         </label>
-        <button className="btn primary small" disabled={!connected} onClick={takeoff}>
+        <button className="btn primary small" disabled={!connected || !piOnline} onClick={takeoff}>
           🛫 Takeoff
         </button>
-        <button className="btn stop small" disabled={!connected} onClick={land}>
+        <button className="btn stop small" disabled={!connected || !piOnline} onClick={land}>
           🛬 Land
         </button>
       </div>
 
-      <h3 style={{ marginTop: '16px' }}>4 · Mission Dispatch</h3>
+      <h3 style={{ marginTop: '16px' }}>5 · Mission Dispatch</h3>
       <button className="btn primary" disabled={!canTransmit} onClick={transmit}>
         Transmit mission
       </button>
       <div className="btn-row">
-        <button className="btn go" disabled={!sent || !ackOk} onClick={start}>
+        <button className="btn go" disabled={!canStart} onClick={start}>
           Start Mission
         </button>
         <button className="btn stop" disabled={!connected} onClick={abort}>
@@ -42,7 +76,11 @@ export default function MissionControls({ waypoints, connected, send, ackOk }) {
         </button>
       </div>
       {!connected && <p className="hint">Waiting for router link…</p>}
+      {connected && !piOnline && <p className="hint">Router online — waiting for Pi autonomy link…</p>}
       {sent && !ackOk && <p className="hint">Mission sent — waiting for Pi ACK…</p>}
+      {sent && ackOk && !isArmed && (
+        <p className="hint">Mission ACKed — click <b>Arm</b>, then <b>Start Mission</b> (within 10s on ArduPilot).</p>
+      )}
       <p className="hint small">
         Keep a hand on the RC flight-mode switch. Moving off GUIDED revokes
         autonomy instantly.

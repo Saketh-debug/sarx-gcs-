@@ -5,17 +5,30 @@ const FSM_LABEL = {
   HOVER: 'Hovering (Guided)', EXPLORE: 'Flying waypoints', NAV_LAND: 'To landing point', LAND: 'Landing',
 }
 
-export default function StatusPanel({ connected, heartbeat, status, ack }) {
+export default function StatusPanel({ connected, piOnline, linkStats, pong, sendPing, heartbeat, status, ack }) {
   return (
     <div className="panel">
-      <h3>Status</h3>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+        <h3 style={{ margin: 0 }}>Status</h3>
+        <button className="btn small" disabled={!connected} onClick={sendPing} title="Test Pi <-> GCS round-trip latency">
+          ⚡ Ping Pi
+        </button>
+      </div>
       <div className="stat">
         <span>Router link</span>
         <b className={connected ? 'ok' : 'bad'}>{connected ? 'connected' : 'offline'}</b>
       </div>
       <div className="stat">
+        <span>Pi &harr; GCS link</span>
+        <b className={piOnline ? 'ok' : 'bad'}>
+          {piOnline
+            ? `online${pong?.rtt_ms != null ? ` (${pong.rtt_ms} ms)` : ''}`
+            : (linkStats?.pi_age != null ? `offline (${linkStats.pi_age}s ago)` : 'offline')}
+        </b>
+      </div>
+      <div className="stat">
         <span>Vehicle</span>
-        <b>{heartbeat ? `${heartbeat.mode}${heartbeat.armed ? ' · ARMED' : ''}` : '—'}</b>
+        <b>{heartbeat ? `${heartbeat.mode}${heartbeat.armed ? ' · ARMED' : ' · DISARMED'}` : '—'}</b>
       </div>
       <div className="stat">
         <span>Autonomy</span>

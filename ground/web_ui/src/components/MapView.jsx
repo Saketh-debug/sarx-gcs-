@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { MapContainer, TileLayer, Marker, Polyline, useMap, useMapEvents } from 'react-leaflet'
+import { MapContainer, TileLayer, Marker, Polyline, Polygon, useMap, useMapEvents } from 'react-leaflet'
 import L from 'leaflet'
 
 // Numbered waypoint pin (last one badged as LAND).
@@ -11,6 +11,15 @@ function wpIcon(index, isLast) {
     html: `<div class="wp-pin" style="background:${bg}">${label}</div>`,
     iconSize: [26, 26],
     iconAnchor: [13, 13],
+  })
+}
+
+function regionIcon(index) {
+  return L.divIcon({
+    className: 'wp-icon',
+    html: `<div class="wp-pin" style="background:#e67e22;width:22px;height:22px;font-size:11px">${index + 1}</div>`,
+    iconSize: [22, 22],
+    iconAnchor: [11, 11],
   })
 }
 
@@ -41,9 +50,29 @@ function FollowDrone({ position }) {
   return null
 }
 
-export default function MapView({ waypoints, position, onAddWaypoint, onMoveWaypoint, onDeleteWaypoint }) {
+export default function MapView({
+  waypoints,
+  regionPoints = [],
+  planMode = 'waypoints',
+  position,
+  onAddWaypoint,
+  onMoveWaypoint,
+  onDeleteWaypoint,
+  onAddRegionPoint,
+  onMoveRegionPoint,
+  onDeleteRegionPoint,
+}) {
   const center = position ? [position.lat, position.lon] : [17.4123, 78.1234]
   const line = waypoints.map((w) => [w.lat, w.lon])
+  const poly = regionPoints.map((p) => [p.lat, p.lon])
+
+  const handleMapClick = (lat, lon) => {
+    if (planMode === 'region' && onAddRegionPoint) {
+      onAddRegionPoint(lat, lon)
+    } else if (onAddWaypoint) {
+      onAddWaypoint(lat, lon)
+    }
+  }
 
   return (
     <MapContainer center={center} zoom={16} className="map">
@@ -51,14 +80,40 @@ export default function MapView({ waypoints, position, onAddWaypoint, onMoveWayp
         attribution='&copy; OpenStreetMap contributors'
         url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
       />
-      <ClickToAdd onAdd={onAddWaypoint} />
+      <ClickToAdd onAdd={handleMapClick} />
       <FollowDrone position={position} />
 
-      {line.length > 1 && <Polyline positions={line} color="#2d6cdf" weight={3} opacity={0.8} />}
+      {poly.length >= 3 && (
+        <Polygon
+          positions={poly}
+          pathOptions={{ color: '#e67e22', fillColor: '#e67e22', fillOpacity: 0.18, weight: 2, dashArray: '6 4' }}
+        />
+      )}
+      {poly.length === 2 && (
+        <Polyline positions={poly} color="#e67e22" weight={2} dashArray="6 4" />
+      )}
+
+      {regionPoints.map((p, i) => (
+        <Marker
+          key={`reg-${i}`}
+          position={[p.lat, p.lon]}
+          draggable
+          icon={regionIcon(i)}
+          eventHandlers={{
+            dragend: (e) => {
+              const ll = e.target.getLatLng()
+              onMoveRegionPoint?.(i, ll.lat, ll.lng)
+            },
+            contextmenu: () => onDeleteRegionPoint?.(i),
+          }}
+        />
+      ))}
+
+      {line.length > 1 && <Polyline positions={line} color="#2d6cdf" weight={3} opacity={0.85} />}
 
       {waypoints.map((w, i) => (
         <Marker
-          key={i}
+          key={`wp-${i}`}
           position={[w.lat, w.lon]}
           draggable
           icon={wpIcon(i, i === waypoints.length - 1)}

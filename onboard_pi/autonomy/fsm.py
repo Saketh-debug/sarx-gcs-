@@ -45,6 +45,9 @@ class FsmConfig:
     land_on_last_wp: bool = True   # treat final waypoint as the landing point
     min_satellites: int = 8
     max_hdop: float = 2.0
+    min_battery_pct: int = 15
+    max_alt_m: float = 120.0
+    max_wp_dist_m: float = 2000.0
     status_hz: float = 2.0
 
 
@@ -58,22 +61,29 @@ class AutonomyFSM:
         self.wp_index = 0
         self._dwell_until = 0.0
         self._start_requested = False
+        self._start_alt = cfg.takeoff_alt_m
         self._abort_requested = False
         self._takeoff_requested = False
         self._takeoff_alt = cfg.takeoff_alt_m
         self._land_requested = False
+        self._arm_requested = False
+        self._disarm_requested = False
         self._active_takeoff_alt = cfg.takeoff_alt_m
         self._next_after_takeoff = State.HOVER
         self._lock = threading.Lock()
         self._last_status = 0.0
         self._guided_lost_count = 0
+        self._prearm_phase = "WAIT_GPS"
+        self._prearm_deadline = 0.0
+        self._state_entered_at = time.time()
 
     # ---- operator commands (called from the MAVLink pump thread) -----------
     def handle_command(self, cmd_id: int, param: float = 0.0) -> None:
         with self._lock:
             if cmd_id == mc.CMD_START:
                 self._start_requested = True
-                print("[fsm] START requested")
+                self._start_alt = param if param > 0 else self.cfg.takeoff_alt_m
+                print(f"[fsm] START requested (alt={self._start_alt:.1f}m)")
             elif cmd_id == mc.CMD_ABORT:
                 self._abort_requested = True
                 print("[fsm] ABORT requested")
@@ -84,11 +94,17 @@ class AutonomyFSM:
             elif cmd_id == mc.CMD_LAND:
                 self._land_requested = True
                 print("[fsm] LAND requested")
+            elif cmd_id == mc.CMD_ARM:
+                self._arm_requested = True
+                print("[fsm] ARM test requested")
+            elif cmd_id == mc.CMD_DISARM:
+                self._disarm_requested = True
+                print("[fsm] DISARM requested")
 
-    def _consume_start(self) -> bool:
+    def _consume_start(self) -> tuple[bool, float]:
         with self._lock:
             v, self._start_requested = self._start_requested, False
-            return v
+            return v, self._start_alt
 
     def _consume_abort(self) -> bool:
         with self._lock:
@@ -104,6 +120,34 @@ class AutonomyFSM:
         with self._lock:
             v, self._land_requested = self._land_requested, False
             return v
+
+    def _consume_arm(self) -> bool:
+        with self._lock:
+            v, self._arm_requested = self._arm_requested, False
+            return v
+
+    def _consume_disarm(self) -> bool:
+        with self._lock:
+            v, self._disarm_requested = self._disarm_requested, False
+            return v
+
+    def _set_state(self, new_state: State) -> None:
+        if self.state != new_state:
+            self.state = new_state
+            self._state_entered_at = time.time()
+            self._guided_lost_count = 0
+
+    def _validate_mission(self, tlm: Telemetry) -> Optional[str]:
+        if not self.mission:
+            return "empty mission"
+        for i, wp in enumerate(self.mission):
+            if wp.alt > self.cfg.max_alt_m:
+                return f"wp{i+1} alt {wp.alt:.0f}m > max {self.cfg.max_alt_m:.0f}m"
+            if tlm.lat != 0.0 and tlm.lon != 0.0:
+                d = self._dist_to(tlm, wp)
+                if d > self.cfg.max_wp_dist_m:
+                    return f"wp{i+1} {d:.0f}m > max {self.cfg.max_wp_dist_m:.0f}m"
+        return None
 
     # ---- helpers -----------------------------------------------------------
     def _emit_status(self, note: str = "") -> None:
@@ -134,7 +178,7 @@ class AutonomyFSM:
             self._goto(next_wp)
         else:
             print(f"[fsm] Completed all exploration waypoints (0..{explore_end}) -> transitioning to NAV_LAND")
-            self.state = State.NAV_LAND
+            self._set_state(State.NAV_LAND)
             land_wp = self.mission[-1]
             print(f"[fsm] Commanding landing point: lat={land_wp.lat}, lon={land_wp.lon}, alt={land_wp.alt}")
             self._goto(land_wp)
@@ -142,9 +186,19 @@ class AutonomyFSM:
     # ---- main loop ---------------------------------------------------------
     def run(self) -> None:
         print("[fsm] running")
-        self.state = State.IDLE
+        self._set_state(State.IDLE)
         while True:
             tlm = self.mav.snapshot()
+
+            # Failsafe 1: FC heartbeat loss (>3.0s) -> drop to IDLE so FC failsafe owns vehicle
+            hb_lost = (tlm.last_heartbeat > 0 and (time.time() - tlm.last_heartbeat) > 3.0)
+            if hb_lost:
+                if self.state not in (State.BOOT, State.IDLE):
+                    print("[fsm] FAILSAFE: FC heartbeat lost -> dropping to IDLE")
+                    self._set_state(State.IDLE)
+                self._emit_status("FC heartbeat lost!")
+                time.sleep(0.1)
+                continue
 
             # a freshly uploaded mission always returns us to a clean IDLE
             new = self.rx.take_new_mission()
@@ -153,21 +207,41 @@ class AutonomyFSM:
                 self.wp_index = 0
                 if self.state not in (State.IDLE,):
                     print("[fsm] new mission mid-flight -> returning to IDLE")
-                self.state = State.IDLE
+                self._set_state(State.IDLE)
 
             # global abort: stop autonomy, hold in HOVER if airborne else IDLE
             if self._consume_abort():
-                if tlm.armed and tlm.rel_alt >= 2.0:
+                if tlm.armed and tlm.rel_alt >= 1.5:
                     print("[fsm] abort -> holding in HOVER")
-                    self.state = State.HOVER
+                    self._set_state(State.HOVER)
                 else:
-                    self.state = State.IDLE
+                    self._set_state(State.IDLE)
 
             # global land command
             if self._consume_land():
                 print("[fsm] LAND command received -> commanding land")
                 self.mav.land()
-                self.state = State.LAND
+                self._set_state(State.LAND)
+
+            # global disarm command (ground-only safety guard)
+            if self._consume_disarm():
+                if tlm.rel_alt < 1.5:
+                    print("[fsm] DISARM command received on ground -> disarming")
+                    self.mav.disarm()
+                    self._set_state(State.IDLE)
+                    self._emit_status("disarm sent")
+                else:
+                    print("[fsm] DISARM refused: vehicle airborne!")
+                    self._emit_status("disarm refused: airborne")
+
+            # Failsafe 2: Low battery while airborne in HOVER/EXPLORE -> auto LAND
+            if (self.state in (State.HOVER, State.EXPLORE, State.NAV_LAND)
+                    and tlm.armed and tlm.rel_alt >= 1.5
+                    and 0 <= tlm.battery_remaining <= self.cfg.min_battery_pct):
+                print(f"[fsm] FAILSAFE: Low battery ({tlm.battery_remaining}%) -> commanding LAND")
+                self.mav.land()
+                self._set_state(State.LAND)
+                self._emit_status(f"low batt {tlm.battery_remaining}% -> LAND")
 
             self._tick(tlm)
             self._emit_status()
@@ -175,57 +249,129 @@ class AutonomyFSM:
 
     def _tick(self, tlm: Telemetry) -> None:
         if self.state == State.IDLE:
+            if self._consume_arm():
+                if tlm.rel_alt >= 1.5:
+                    self._emit_status("arm test refused: airborne")
+                else:
+                    print("[fsm] bench ARM test (no flight) -> sending arm")
+                    self.mav.arm()
+                    self._emit_status("arm test sent")
+                return
+
             req_takeoff, to_alt = self._consume_takeoff()
             if req_takeoff:
+                if to_alt <= 0 or to_alt > self.cfg.max_alt_m:
+                    self._emit_status(f"takeoff alt {to_alt:.0f}m invalid")
+                    return
                 if tlm.armed and tlm.rel_alt >= 2.0:
                     print("[fsm] TAKEOFF requested while already airborne -> ensuring GUIDED -> HOVER")
                     if not self._in_guided(tlm):
                         self.mav.set_mode("GUIDED")
-                    self.state = State.HOVER
+                    self._set_state(State.HOVER)
                 else:
                     self._active_takeoff_alt = to_alt
                     self._next_after_takeoff = State.HOVER
-                    self.state = State.PREARM
-            elif self.mission and self._consume_start():
-                if tlm.armed and tlm.rel_alt >= 2.0:
-                    print("[fsm] START requested while already airborne -> ensuring GUIDED -> EXPLORE")
-                    if not self._in_guided(tlm):
-                        self.mav.set_mode("GUIDED")
-                    self.wp_index = 0
-                    self._dwell_until = 0.0
-                    self._goto(self.mission[0])
-                    self.state = State.EXPLORE
-                else:
-                    self._active_takeoff_alt = self.cfg.takeoff_alt_m
-                    self._next_after_takeoff = State.EXPLORE
-                    self.state = State.PREARM
+                    self._prearm_phase = "WAIT_GPS"
+                    self._set_state(State.PREARM)
+            elif self.mission:
+                req_start, start_alt = self._consume_start()
+                if req_start:
+                    err = self._validate_mission(tlm)
+                    if err:
+                        print(f"[fsm] Mission rejected: {err}")
+                        self._emit_status(f"rejected: {err}")
+                        return
+                    if tlm.armed and tlm.rel_alt >= 2.0:
+                        print("[fsm] START requested while already airborne -> ensuring GUIDED -> EXPLORE")
+                        if not self._in_guided(tlm):
+                            self.mav.set_mode("GUIDED")
+                        self.wp_index = 0
+                        self._dwell_until = 0.0
+                        self._goto(self.mission[0])
+                        self._set_state(State.EXPLORE)
+                    else:
+                        self._active_takeoff_alt = min(start_alt, self.cfg.max_alt_m) if start_alt > 0 else self.cfg.takeoff_alt_m
+                        self._next_after_takeoff = State.EXPLORE
+                        self._prearm_phase = "WAIT_GPS"
+                        self._set_state(State.PREARM)
 
         elif self.state == State.PREARM:
-            if tlm.fix_type < 3 or tlm.satellites < self.cfg.min_satellites \
-                    or tlm.hdop > self.cfg.max_hdop:
-                self._emit_status(f"prearm wait fix={tlm.fix_type} sat={tlm.satellites}")
+            if self._prearm_phase == "WAIT_GPS":
+                if tlm.fix_type < 3 or tlm.satellites < self.cfg.min_satellites \
+                        or tlm.hdop > self.cfg.max_hdop:
+                    self._emit_status(f"prearm wait fix={tlm.fix_type} sat={tlm.satellites}")
+                    return
+                if 0 <= tlm.battery_remaining <= self.cfg.min_battery_pct:
+                    print(f"[fsm] prearm aborted: low battery {tlm.battery_remaining}%")
+                    self._emit_status(f"prearm fail: batt {tlm.battery_remaining}%")
+                    self._set_state(State.IDLE)
+                    return
+                print("[fsm] prearm GPS OK -> switching to GUIDED")
+                self.mav.set_mode("GUIDED")
+                self._prearm_phase = "WAIT_GUIDED"
+                self._prearm_deadline = time.time() + 5.0
                 return
-            target_alt = getattr(self, "_active_takeoff_alt", self.cfg.takeoff_alt_m)
-            print(f"[fsm] prearm OK -> GUIDED + arm + takeoff ({target_alt:.1f}m)")
-            self.mav.set_mode("GUIDED")
-            time.sleep(0.5)
-            self.mav.arm()
-            time.sleep(1.0)
-            self.mav.takeoff(target_alt)
-            self.state = State.TAKEOFF
+
+            if self._prearm_phase == "WAIT_GUIDED":
+                if self._in_guided(tlm):
+                    if tlm.armed:
+                        target_alt = getattr(self, "_active_takeoff_alt", self.cfg.takeoff_alt_m)
+                        print(f"[fsm] GUIDED & already ARMED -> commanding takeoff ({target_alt:.1f}m)")
+                        self.mav.takeoff(target_alt)
+                        self._set_state(State.TAKEOFF)
+                    else:
+                        print("[fsm] GUIDED confirmed -> arming")
+                        self.mav.arm()
+                        self._prearm_phase = "WAIT_ARM"
+                        self._prearm_deadline = time.time() + 5.0
+                elif time.time() > self._prearm_deadline:
+                    print("[fsm] prearm failed: GUIDED mode timeout")
+                    self._emit_status("prearm fail: GUIDED timeout")
+                    self._set_state(State.IDLE)
+                return
+
+            if self._prearm_phase == "WAIT_ARM":
+                if tlm.armed:
+                    target_alt = getattr(self, "_active_takeoff_alt", self.cfg.takeoff_alt_m)
+                    print(f"[fsm] ARMED confirmed -> commanding takeoff ({target_alt:.1f}m)")
+                    self.mav.takeoff(target_alt)
+                    self._set_state(State.TAKEOFF)
+                elif tlm.last_arm_ack_result not in (None, 0):
+                    print(f"[fsm] prearm failed: arm rejected (result={tlm.last_arm_ack_result})")
+                    self._emit_status(f"arm rejected ({tlm.last_arm_ack_result})")
+                    self._set_state(State.IDLE)
+                elif time.time() > self._prearm_deadline:
+                    print("[fsm] prearm failed: arm timeout")
+                    self._emit_status("prearm fail: arm timeout")
+                    self._set_state(State.IDLE)
+                return
 
         elif self.state == State.TAKEOFF:
+            if not tlm.armed and (time.time() - self._state_entered_at) > 2.0:
+                print("[fsm] disarmed during takeoff -> IDLE")
+                self._set_state(State.IDLE)
+                return
+
             if not self._in_guided(tlm):
                 self._guided_lost_count += 1
                 if self._guided_lost_count >= 8:
                     print(f"[fsm] left GUIDED during takeoff (mode={tlm.mode}) -> IDLE")
-                    self.state = State.IDLE
-                    self._guided_lost_count = 0
+                    self._set_state(State.IDLE)
                     return
             else:
                 self._guided_lost_count = 0
 
             target_alt = getattr(self, "_active_takeoff_alt", self.cfg.takeoff_alt_m)
+            if (time.time() - self._state_entered_at) > 30.0 and tlm.rel_alt < 0.5 * target_alt:
+                print("[fsm] takeoff timeout without climbing -> IDLE")
+                self._emit_status("takeoff timeout")
+                if tlm.rel_alt >= 1.5:
+                    self.mav.land()
+                    self._set_state(State.LAND)
+                else:
+                    self._set_state(State.IDLE)
+                return
+
             if tlm.rel_alt >= 0.95 * target_alt:
                 next_state = getattr(self, "_next_after_takeoff", State.HOVER)
                 if next_state == State.EXPLORE and self.mission:
@@ -233,37 +379,50 @@ class AutonomyFSM:
                     self.wp_index = 0
                     self._dwell_until = 0.0
                     self._goto(self.mission[0])
-                    self.state = State.EXPLORE
+                    self._set_state(State.EXPLORE)
                 else:
                     print(f"[fsm] reached takeoff alt {tlm.rel_alt:.1f} m -> HOVER (awaiting operator)")
-                    self.state = State.HOVER
+                    self._set_state(State.HOVER)
 
         elif self.state == State.HOVER:
+            if not tlm.armed:
+                print("[fsm] disarmed during HOVER -> IDLE")
+                self._set_state(State.IDLE)
+                return
             if not self._in_guided(tlm):
                 self._guided_lost_count += 1
                 if self._guided_lost_count >= 8:
                     print(f"[fsm] left GUIDED during hover (mode={tlm.mode}) -> IDLE")
-                    self.state = State.IDLE
-                    self._guided_lost_count = 0
+                    self._set_state(State.IDLE)
                     return
             else:
                 self._guided_lost_count = 0
 
             self._emit_status("hovering in GUIDED")
-            if self.mission and self._consume_start():
-                print(f"[fsm] START requested from HOVER -> EXPLORE ({len(self.mission)} waypoints)")
-                self.wp_index = 0
-                self._dwell_until = 0.0
-                self._goto(self.mission[0])
-                self.state = State.EXPLORE
+            if self.mission:
+                req_start, _ = self._consume_start()
+                if req_start:
+                    err = self._validate_mission(tlm)
+                    if err:
+                        print(f"[fsm] Mission rejected: {err}")
+                        self._emit_status(f"rejected: {err}")
+                        return
+                    print(f"[fsm] START requested from HOVER -> EXPLORE ({len(self.mission)} waypoints)")
+                    self.wp_index = 0
+                    self._dwell_until = 0.0
+                    self._goto(self.mission[0])
+                    self._set_state(State.EXPLORE)
 
         elif self.state == State.EXPLORE:
+            if not tlm.armed:
+                print("[fsm] disarmed during EXPLORE -> IDLE")
+                self._set_state(State.IDLE)
+                return
             if not self._in_guided(tlm):
                 self._guided_lost_count += 1
                 if self._guided_lost_count >= 8:
                     print(f"[fsm] left GUIDED during EXPLORE (mode={tlm.mode}) -> IDLE")
-                    self.state = State.IDLE
-                    self._guided_lost_count = 0
+                    self._set_state(State.IDLE)
                     return
             else:
                 self._guided_lost_count = 0
@@ -275,7 +434,7 @@ class AutonomyFSM:
             explore_end = last_idx - 1 if self.cfg.land_on_last_wp else last_idx
             if self.wp_index > explore_end:
                 print(f"[fsm] Exploration waypoints complete -> transitioning to NAV_LAND")
-                self.state = State.NAV_LAND
+                self._set_state(State.NAV_LAND)
                 self._dwell_until = 0.0
                 land_wp = self.mission[-1]
                 print(f"[fsm] Commanding landing point: lat={land_wp.lat}, lon={land_wp.lon}, alt={land_wp.alt}")
@@ -285,12 +444,14 @@ class AutonomyFSM:
             wp = self.mission[self.wp_index]
             self._goto(wp)
             d = self._dist_to(tlm, wp)
+            wp_alt = wp.alt if wp.alt > 0 else self.cfg.takeoff_alt_m
+            alt_ok = abs(tlm.rel_alt - wp_alt) <= max(2.0, self.cfg.accept_radius_m)
             if d > 2000.0:
                 self._emit_status(f"wp{self.wp_index + 1}/{len(self.mission)} {d/1000:.1f}km away!")
             else:
                 self._emit_status(f"wp{self.wp_index + 1}/{len(self.mission)} d={d:.1f}m")
 
-            if d <= self.cfg.accept_radius_m:
+            if d <= self.cfg.accept_radius_m and alt_ok:
                 if self._dwell_until == 0.0:
                     if self.cfg.dwell_s > 0:
                         self._dwell_until = time.time() + self.cfg.dwell_s
@@ -307,12 +468,15 @@ class AutonomyFSM:
                     self._dwell_until = 0.0
 
         elif self.state == State.NAV_LAND:
+            if not tlm.armed:
+                print("[fsm] disarmed during NAV_LAND -> IDLE")
+                self._set_state(State.IDLE)
+                return
             if not self._in_guided(tlm):
                 self._guided_lost_count += 1
                 if self._guided_lost_count >= 8:
                     print(f"[fsm] left GUIDED during NAV_LAND (mode={tlm.mode}) -> IDLE")
-                    self.state = State.IDLE
-                    self._guided_lost_count = 0
+                    self._set_state(State.IDLE)
                     return
             else:
                 self._guided_lost_count = 0
@@ -324,11 +488,11 @@ class AutonomyFSM:
             if d <= self.cfg.accept_radius_m:
                 print(f"[fsm] Arrived at landing point (d={d:.1f}m) -> commanding LAND")
                 self.mav.land()
-                self.state = State.LAND
+                self._set_state(State.LAND)
 
         elif self.state == State.LAND:
             self._emit_status("landing")
             if not tlm.armed:  # ArduPilot auto-disarms on touchdown
                 print("[fsm] Disarmed after touchdown -> mission completed successfully, returning to IDLE")
                 self.wp_index = 0
-                self.state = State.IDLE
+                self._set_state(State.IDLE)

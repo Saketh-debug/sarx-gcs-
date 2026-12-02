@@ -49,6 +49,8 @@ CMD_ABORT = 2    # stop autonomy; hand back to GUIDED hover / pilot
 CMD_TAKEOFF = 3  # takeoff at current location to specified altitude (data[1:5] = float alt)
 CMD_LAND = 4     # land immediately at current position
 CMD_PING = 5     # link latency ping test (data[1:9] = double timestamp)
+CMD_ARM = 6      # bench arm test (no flight)
+CMD_DISARM = 7   # disarm motors
 
 # TUNNEL payload is a fixed 128-byte field; we reserve 4 for the chunk header.
 TUNNEL_PAYLOAD_SIZE = 128

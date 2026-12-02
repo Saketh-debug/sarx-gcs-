@@ -37,7 +37,10 @@ class Telemetry:
     fix_type: int = 0
     satellites: int = 0
     hdop: float = 99.9
+    voltage_v: float = 0.0
+    battery_remaining: int = -1
     last_heartbeat: float = 0.0
+    last_arm_ack_result: Optional[int] = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
@@ -75,6 +78,7 @@ class MavInterface:
                 self._target_comp = hb.get_srcComponent() or 1
                 with self.tlm._lock:
                     self.tlm.connected = True
+                    self.tlm.last_heartbeat = time.time()
                 print(f"[mav] heartbeat from system {self._target_sys} component {self._target_comp}")
                 return True
         return False
@@ -115,6 +119,12 @@ class MavInterface:
                     self.tlm.fix_type = msg.fix_type
                     self.tlm.satellites = msg.satellites_visible
                     self.tlm.hdop = msg.eph / 100.0 if msg.eph != 65535 else 99.9
+                elif t == "SYS_STATUS" and is_vehicle:
+                    self.tlm.voltage_v = msg.voltage_battery / 1000.0 if msg.voltage_battery != 65535 else 0.0
+                    self.tlm.battery_remaining = msg.battery_remaining
+                elif t == "COMMAND_ACK" and is_vehicle:
+                    if msg.command == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
+                        self.tlm.last_arm_ack_result = msg.result
 
             if t == "TUNNEL" and msg.payload_type == mc.TUNNEL_PAYLOAD_TYPE and self._on_tunnel:
                 self._on_tunnel(bytes(msg.payload[:msg.payload_length]))
@@ -134,9 +144,16 @@ class MavInterface:
             mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode_id)
 
     def arm(self) -> None:
+        with self.tlm._lock:
+            self.tlm.last_arm_ack_result = None
         self.master.mav.command_long_send(
             self._target_sys, self._target_comp,
             mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, 1, 0, 0, 0, 0, 0, 0)
+
+    def disarm(self) -> None:
+        self.master.mav.command_long_send(
+            self._target_sys, self._target_comp,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, 0, 0, 0, 0, 0, 0, 0)
 
     def takeoff(self, alt_m: float) -> None:
         self.master.mav.command_long_send(
