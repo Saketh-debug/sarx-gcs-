@@ -169,6 +169,15 @@ class MavInterface:
             int(lat * 1e7), int(lon * 1e7), alt_m,
             0, 0, 0, 0, 0, 0, 0, 0)
 
+    def goto_yaw_rate(self, lat: float, lon: float, alt_m: float, yaw_rate_deg_s: float = 45.0) -> None:
+        """Hold position at (lat, lon, alt_m) while rotating at yaw_rate_deg_s."""
+        self.master.mav.set_position_target_global_int_send(
+            0, self._target_sys, self._target_comp,
+            mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+            0b0000011111111000,  # position + yaw_rate enabled; vel/accel/yaw ignored
+            int(lat * 1e7), int(lon * 1e7), alt_m,
+            0, 0, 0, 0, 0, 0, 0, math.radians(yaw_rate_deg_s))
+
     def land(self) -> None:
         self.master.mav.command_long_send(
             self._target_sys, self._target_comp,

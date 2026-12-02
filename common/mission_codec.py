@@ -51,6 +51,9 @@ CMD_LAND = 4     # land immediately at current position
 CMD_PING = 5     # link latency ping test (data[1:9] = double timestamp)
 CMD_ARM = 6      # bench arm test (no flight)
 CMD_DISARM = 7   # disarm motors
+CMD_VISION_START = 8  # start/resume live human detection & video recording
+CMD_VISION_STOP = 9   # pause detection & finalize/save video recording
+CMD_START_PERSON_TEST = 10  # start mission in person-detect-test mode (divert + 360 yaw on 1st person)
 
 # TUNNEL payload is a fixed 128-byte field; we reserve 4 for the chunk header.
 TUNNEL_PAYLOAD_SIZE = 128

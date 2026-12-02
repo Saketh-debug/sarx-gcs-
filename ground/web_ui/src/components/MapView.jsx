@@ -33,6 +33,15 @@ function droneIcon(hdg) {
   })
 }
 
+function personIcon() {
+  return L.divIcon({
+    className: 'wp-icon',
+    html: `<div class="person-pin" title="Detected Person">P</div>`,
+    iconSize: [28, 28],
+    iconAnchor: [14, 14],
+  })
+}
+
 function ClickToAdd({ onAdd }) {
   useMapEvents({ click(e) { onAdd(e.latlng.lat, e.latlng.lng) } })
   return null
@@ -55,6 +64,7 @@ export default function MapView({
   regionPoints = [],
   planMode = 'waypoints',
   position,
+  detectedPerson = null,
   onAddWaypoint,
   onMoveWaypoint,
   onDeleteWaypoint,
@@ -123,6 +133,10 @@ export default function MapView({
           }}
         />
       ))}
+
+      {detectedPerson && (
+        <Marker position={[detectedPerson[0], detectedPerson[1]]} icon={personIcon()} />
+      )}
 
       {position && <Marker position={[position.lat, position.lon]} icon={droneIcon(position.hdg)} />}
     </MapContainer>

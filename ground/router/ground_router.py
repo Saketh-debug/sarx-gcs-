@@ -287,6 +287,9 @@ async def ws_handler(websocket, router: Router):
                     "land": mc.CMD_LAND,
                     "arm": mc.CMD_ARM,
                     "disarm": mc.CMD_DISARM,
+                    "vision_start": mc.CMD_VISION_START,
+                    "vision_stop": mc.CMD_VISION_STOP,
+                    "start_person_test": mc.CMD_START_PERSON_TEST,
                 }
                 cmd_id = cmd_map.get(msg.get("cmd"))
                 if cmd_id is not None:

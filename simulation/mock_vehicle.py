@@ -57,6 +57,7 @@ class MockVehicle:
         self.target_lat = init_lat
         self.target_lon = init_lon
         self.target_alt = 0.0
+        self.yaw_rate_dps = 0.0
         self.is_flying = False
         self.is_landing = False
 
@@ -122,6 +123,8 @@ class MockVehicle:
                         dlon = (step * math.sin(math.radians(bearing))) / (111320.0 * math.cos(math.radians(self.lat)))
                         self.lat += dlat
                         self.lon += dlon
+                    elif abs(self.yaw_rate_dps) > 0.1:
+                        self.hdg = (self.hdg + self.yaw_rate_dps * dt) % 360.0
 
     def telemetry_loop(self):
         mav = self.mav
@@ -253,6 +256,10 @@ class MockVehicle:
                         self.target_lat = msg.lat_int / 1e7
                         self.target_lon = msg.lon_int / 1e7
                         self.target_alt = msg.alt
+                        if not (msg.type_mask & 0b0000100000000000):
+                            self.yaw_rate_dps = math.degrees(msg.yaw_rate)
+                        else:
+                            self.yaw_rate_dps = 0.0
                         self.is_flying = True
 
     def run(self):

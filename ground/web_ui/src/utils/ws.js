@@ -26,6 +26,8 @@ export function useRouterSocket(url = 'ws://127.0.0.1:8080') {
     hbArmed: null,
     fsmState: null,
     fsmNote: null,
+    visionActive: null,
+    personStage: null,
     piOnline: null,
     hbLost: false,
   })
@@ -97,6 +99,24 @@ export function useRouterSocket(url = 'ws://127.0.0.1:8080') {
               pushLog(`Autonomy FSM: ${msg.s}${note ? ` — ${note}` : ''}`, isFs ? 'error' : 'info')
               if (isFs) {
                 triggerFailsafe('Autonomy Failsafe / Alert', `${msg.s}: ${note}`, 'critical')
+              }
+            }
+            if (msg.v !== undefined && p.visionActive !== msg.v) {
+              p.visionActive = msg.v
+              pushLog(
+                msg.v === 1 ? 'Vision: Human detection & MP4 recording STARTED' : 'Vision: Paused & MP4 saved (Standby)',
+                msg.v === 1 ? 'success' : 'info'
+              )
+            }
+            if (msg.ps !== p.personStage) {
+              p.personStage = msg.ps || null
+              const coords = Array.isArray(msg.p) ? ` (${msg.p[0].toFixed(6)}, ${msg.p[1].toFixed(6)})` : ''
+              if (msg.ps === 'nav') {
+                pushLog(`Person detected${coords} — navigating to coordinate to perform yaw rotation`, 'warn')
+              } else if (msg.ps === 'yaw') {
+                pushLog(`Yaw rotation started${coords}`, 'warn')
+              } else if (msg.ps === 'done') {
+                pushLog('Yaw rotation over and moving on to remaining waypoints', 'success')
               }
             }
             break

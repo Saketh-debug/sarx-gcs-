@@ -34,6 +34,16 @@ export default function StatusPanel({ connected, piOnline, linkStats, pong, send
         <span>Autonomy</span>
         <b>{status ? (FSM_LABEL[status.s] || status.s) : '—'}</b>
       </div>
+      <div className="stat">
+        <span>Vision / Rec</span>
+        <b className={status?.v === 1 ? 'ok' : ''}>
+          {status?.v === 1
+            ? `RECORDING (${status?.c ?? 0} found)`
+            : status?.v === 0
+              ? 'Standby'
+              : '—'}
+        </b>
+      </div>
       {status && status.n > 0 && (
         <div className="stat">
           <span>Progress</span>

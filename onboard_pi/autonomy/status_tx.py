@@ -16,9 +16,21 @@ import mission_codec as mc  # noqa: E402
 
 
 def send_status(mav, state: str, wp_index: int, wp_total: int,
-                note: str = "") -> None:
+                note: str = "", vision_active: bool | None = None,
+                survivor_count: int | None = None,
+                person_stage: str | None = None,
+                person_lat: float | None = None,
+                person_lon: float | None = None) -> None:
     obj = {"s": state, "i": wp_index, "n": wp_total}
-    if note:
+    if vision_active is not None:
+        obj["v"] = 1 if vision_active else 0
+    if survivor_count is not None:
+        obj["c"] = int(survivor_count)
+    if person_stage:
+        obj["ps"] = person_stage
+        if person_lat is not None and person_lon is not None:
+            obj["p"] = [round(person_lat, 6), round(person_lon, 6)]
+    if note and not person_stage:
         obj["m"] = note[:40]
     data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
     if len(data) > mc.MAX_CHUNK_DATA:

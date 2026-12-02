@@ -21,8 +21,10 @@ extern "C" {
 #define CMD_TAKEOFF 3
 #define CMD_LAND    4
 #define CMD_PING    5
-#define CMD_ARM     6
-#define CMD_DISARM  7
+#define CMD_ARM          6
+#define CMD_DISARM       7
+#define CMD_VISION_START 8
+#define CMD_VISION_STOP  9
 
 // ---- MAVLink TUNNEL Parameters ----
 #define TUNNEL_PAYLOAD_TYPE 38501

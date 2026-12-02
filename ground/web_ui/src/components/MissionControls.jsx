@@ -1,10 +1,23 @@
 import { useState, useEffect } from 'react'
 
-export default function MissionControls({ waypoints, connected, piOnline, heartbeat, position, send, ackOk }) {
+export default function MissionControls({
+  waypoints,
+  connected,
+  piOnline,
+  heartbeat,
+  position,
+  status,
+  send,
+  ackOk,
+  startCmd = 'start',
+  startLabel = 'Start Mission',
+}) {
   const [sent, setSent] = useState(false)
   const [takeoffAlt, setTakeoffAlt] = useState(15)
   const isArmed = Boolean(heartbeat?.armed)
   const isAirborne = Boolean(isArmed && (position?.alt ?? 0) >= 1.5)
+  const visionState = status?.v // undefined = offline/not running, 0 = standby, 1 = active/recording
+  const visionActive = visionState === 1
   const canTransmit = connected && piOnline && waypoints.length >= 1
   const canStart = sent && Boolean(ackOk) && isArmed
 
@@ -16,12 +29,14 @@ export default function MissionControls({ waypoints, connected, piOnline, heartb
   const transmit = () => {
     if (send({ kind: 'mission', waypoints })) setSent(true)
   }
-  const start = () => send({ kind: 'command', cmd: 'start', alt: Number(takeoffAlt) })
+  const start = () => send({ kind: 'command', cmd: startCmd, alt: Number(takeoffAlt) })
   const abort = () => send({ kind: 'command', cmd: 'abort' })
   const takeoff = () => send({ kind: 'command', cmd: 'takeoff', alt: Number(takeoffAlt) })
   const land = () => send({ kind: 'command', cmd: 'land' })
   const arm = () => send({ kind: 'command', cmd: 'arm' })
   const disarm = () => send({ kind: 'command', cmd: 'disarm' })
+  const startVision = () => send({ kind: 'command', cmd: 'vision_start' })
+  const stopVision = () => send({ kind: 'command', cmd: 'vision_stop' })
 
   return (
     <div className="panel">
@@ -69,7 +84,7 @@ export default function MissionControls({ waypoints, connected, piOnline, heartb
       </button>
       <div className="btn-row">
         <button className="btn go" disabled={!canStart} onClick={start}>
-          Start Mission
+          {startLabel}
         </button>
         <button className="btn stop" disabled={!connected} onClick={abort}>
           Abort / Hold
@@ -84,6 +99,33 @@ export default function MissionControls({ waypoints, connected, piOnline, heartb
       <p className="hint small">
         Keep a hand on the RC flight-mode switch. Moving off GUIDED revokes
         autonomy instantly.
+      </p>
+
+      <h3 style={{ marginTop: '16px' }}>6 · Human Detection &amp; Recording</h3>
+      <div className="btn-row" style={{ marginTop: 0, marginBottom: '6px' }}>
+        <button
+          className="btn go small"
+          disabled={!connected || !piOnline || visionActive}
+          onClick={startVision}
+          title="Start ONNX human detection and MP4 recording on Pi"
+        >
+          ▶ Start Model &amp; Rec
+        </button>
+        <button
+          className="btn stop small"
+          disabled={!connected || !piOnline || visionState === 0}
+          onClick={stopVision}
+          title="Pause detection and save/finalize MP4 recording on Pi"
+        >
+          ⏹ Stop &amp; Save
+        </button>
+      </div>
+      <p className="hint small">
+        {visionState === 1
+          ? `Recording & detecting active (${status?.c ?? 0} survivors).`
+          : visionState === 0
+            ? 'Vision in STANDBY (auto-starts on Takeoff / Mission).'
+            : 'Waiting for Pi vision status…'}
       </p>
     </div>
   )

@@ -8,12 +8,14 @@ import RegionSweepPanel from './components/RegionSweepPanel.jsx'
 import FailsafeBanner from './components/FailsafeBanner.jsx'
 import LiveLogPanel from './components/LiveLogPanel.jsx'
 import DiagnosticsView from './components/DiagnosticsView.jsx'
+import PersonDetectPopup from './components/PersonDetectPopup.jsx'
 import { useRouterSocket } from './utils/ws.js'
 
 export default function App() {
   const getInitialTab = () => {
     const hash = window.location.hash.toLowerCase()
     if (hash.includes('diag')) return 'diagnostics'
+    if (hash.includes('person-test')) return 'person-test'
     return 'mission'
   }
 
@@ -22,16 +24,21 @@ export default function App() {
   const [regionPoints, setRegionPoints] = useState([])
   const [planMode, setPlanMode] = useState('waypoints')
   const [cruiseAlt, setCruiseAlt] = useState(15)
+  const [popupDismissedStage, setPopupDismissedStage] = useState(null)
 
   const switchTab = (tab) => {
     setCurrentTab(tab)
-    window.location.hash = tab === 'diagnostics' ? '/diagnostics' : '/mission'
+    if (tab === 'diagnostics') window.location.hash = '/diagnostics'
+    else if (tab === 'person-test') window.location.hash = '/person-test'
+    else window.location.hash = '/mission'
   }
 
   useEffect(() => {
     const onHashChange = () => {
       const hash = window.location.hash.toLowerCase()
-      setCurrentTab(hash.includes('diag') ? 'diagnostics' : 'mission')
+      if (hash.includes('diag')) setCurrentTab('diagnostics')
+      else if (hash.includes('person-test')) setCurrentTab('person-test')
+      else setCurrentTab('mission')
     }
     window.addEventListener('hashchange', onHashChange)
     return () => window.removeEventListener('hashchange', onHashChange)
@@ -112,6 +119,12 @@ export default function App() {
             🗺️ Auto Fly / Mission Operations
           </button>
           <button
+            className={`nav-tab ${currentTab === 'person-test' ? 'active' : ''}`}
+            onClick={() => switchTab('person-test')}
+          >
+            🧍 Person-Detect Test
+          </button>
+          <button
             className={`nav-tab ${currentTab === 'diagnostics' ? 'active' : ''}`}
             onClick={() => switchTab('diagnostics')}
           >
@@ -128,15 +141,28 @@ export default function App() {
       />
 
       {/* Main Content Area */}
-      {currentTab === 'mission' ? (
+      {currentTab === 'mission' || currentTab === 'person-test' ? (
         <div className="app">
+          {currentTab === 'person-test' && status?.ps && popupDismissedStage !== status.ps && (
+            <PersonDetectPopup
+              stage={status.ps}
+              coords={status.p}
+              onDismiss={() => setPopupDismissedStage(status.ps)}
+            />
+          )}
           <div className="map-column">
+            {currentTab === 'person-test' && (
+              <div className="person-test-banner">
+                <strong>Person-Detect Test Mode:</strong> On first person detection, the drone navigates to that coordinate at waypoint altitude, performs a 360° yaw rotation, alerts here, and resumes waypoints.
+              </div>
+            )}
             <div className="map-wrap">
               <MapView
                 waypoints={waypoints}
                 regionPoints={regionPoints}
                 planMode={planMode}
                 position={position}
+                detectedPerson={currentTab === 'person-test' && Array.isArray(status?.p) ? status.p : null}
                 onAddWaypoint={addWaypoint}
                 onMoveWaypoint={moveWaypoint}
                 onDeleteWaypoint={deleteWaypoint}
@@ -172,8 +198,11 @@ export default function App() {
               piOnline={piOnline}
               heartbeat={heartbeat}
               position={position}
+              status={status}
               send={send}
               ackOk={ack?.ok}
+              startCmd={currentTab === 'person-test' ? 'start_person_test' : 'start'}
+              startLabel={currentTab === 'person-test' ? 'Start Person-Detect Test' : 'Start Mission'}
             />
             <StatusPanel
               connected={connected}

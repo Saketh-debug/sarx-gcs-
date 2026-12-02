@@ -249,3 +249,77 @@ input[type=number] {
   font-family: 'Consolas', 'Courier New', monospace; font-size: 12px;
   display: flex; flex-direction: column; gap: 4px;
 }
+
+/* ---- Person-Detect Test Page & Popup ---- */
+.person-test-banner {
+  background: rgba(230, 126, 34, 0.14);
+  border-bottom: 1px solid rgba(230, 126, 34, 0.4);
+  color: #f5c38c;
+  padding: 7px 14px;
+  font-size: 12px;
+}
+
+.person-pin {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #e67e22;
+  color: #fff;
+  font-weight: 700;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid #fff;
+  box-shadow: 0 0 12px rgba(230, 126, 34, 0.9);
+}
+
+.person-popup-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(8, 12, 18, 0.58);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2000;
+  padding: 16px;
+}
+
+.person-popup {
+  background: var(--panel);
+  border: 1px solid #2e3848;
+  border-radius: 10px;
+  padding: 20px 24px;
+  max-width: 460px;
+  width: 100%;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+
+.person-popup-badge {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #fff;
+  margin-bottom: 10px;
+}
+
+.person-popup-title {
+  margin: 0 0 8px;
+  font-size: 17px;
+  line-height: 1.35;
+  color: #fff;
+}
+
+.person-popup-detail {
+  margin: 0 0 16px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.person-popup-actions {
+  display: flex;
+  justify-content: flex-end;
+}
