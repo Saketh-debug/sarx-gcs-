@@ -1,0 +1,16 @@
+# Output & run artifacts
+output/
+
+# Models
+models/
+
+# Tests
+tests/
+test_yolo_ncnn.py
+
+# Python & environment
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+https:/

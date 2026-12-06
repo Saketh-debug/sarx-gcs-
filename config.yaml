@@ -1,0 +1,47 @@
+connection:
+  port: auto
+  baudrate: 115200
+  fallback_if_unconnected: true
+  stale_timeout_s: 2.0
+  scan_ports:
+    - /dev/ttyACM0
+    - /dev/ttyACM1
+    - /dev/serial0
+    - /dev/ttyAMA0
+    - /dev/ttyUSB0
+
+flight:
+  origin_lat: 0.0
+  origin_lon: 0.0
+  default_altitude_agl_m: 6.0
+
+camera:
+  source: 0
+  backend: auto
+  width: 1640
+  height: 1232
+  mount_pitch_deg: -90.0
+  mount_roll_deg: 0.0
+  mount_yaw_deg: 0.0
+  hfov_deg: 108.3
+  calibration_file: null
+
+detection:
+  model_path: models/yolo11n_ncnn_model
+  confidence_threshold: 0.25
+  nms_threshold: 0.45
+  target_fps: 3.0
+  imgsz: 1280
+
+geotagging:
+  max_bank_deg: 30.0
+  max_pitch_deg: 30.0
+  min_grazing_angle_deg: 10.0
+  max_usable_range_m: 500.0
+  dedup_radius_m: 15.0
+  min_detections_to_confirm: 3
+
+output:
+  root_dir: output
+  headless: true
+  record_video: false
