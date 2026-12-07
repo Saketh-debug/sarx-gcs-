@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Standalone Raspberry Pi Person-Detect Test Mission Script.
-
+THIS IS AN UPDATED VERSION RA BETA
 Runs directly on the Pi (via SSH) with NO GCS link, NO ground_router, and NO
 MAVLink TUNNEL chunks. Loads waypoints from a local .kml file, accepts optional
 --launch and --land coordinates, waits for a 10-second countdown, and executes
@@ -102,11 +102,14 @@ def parse_lat_lon(text: str) -> Tuple[float, float]:
     return lat, lon
 
 
-def parse_kml(kml_path: str, default_alt_m: float) -> List[Waypoint]:
+def parse_kml(kml_path: str, default_alt_m: float, use_kml_alt: bool = False) -> List[Waypoint]:
     """Parse a KML file into an ordered list of Waypoints.
 
-    KML stores coordinates as 'lon,lat[,alt]'. Any missing or <= 0 altitude
-    falls back to default_alt_m. Consecutive duplicate points are removed.
+    KML stores coordinates as 'lon,lat[,alt]'. By default, KML altitudes are
+    ignored (Google Earth exports AMSL ground elevation, e.g. ~640m) and all
+    waypoints use default_alt_m. Set use_kml_alt=True to honor positive KML
+    altitudes, falling back to default_alt_m if missing or <= 0.
+    Consecutive duplicate points are removed.
     """
     tree = ET.parse(kml_path)
     root = tree.getroot()
@@ -130,7 +133,7 @@ def parse_kml(kml_path: str, default_alt_m: float) -> List[Waypoint]:
                 continue
             if not (math.isfinite(lat) and math.isfinite(lon)):
                 continue
-            wp_alt = alt if (math.isfinite(alt) and alt > 0.0) else default_alt_m
+            wp_alt = alt if (use_kml_alt and math.isfinite(alt) and alt > 0.0) else default_alt_m
             raw_wps.append(Waypoint(lat=lat, lon=lon, alt=wp_alt))
 
     # Deduplicate consecutive identical points (common in closed KML paths)
@@ -184,7 +187,7 @@ class VisionClient:
 
     def poll_if_due(self, interval_s: float = 0.5) -> None:
         now = time.time()
-        if now - self._last_poll >= interval_rus:
+        if now - self._last_poll >= interval_s:
             self._last_poll = now
             threading.Thread(target=self.send_cmd_sync, args=("status",), daemon=True).start()
 
@@ -421,7 +424,7 @@ def run_mission(args: argparse.Namespace) -> int:
         print(f"[error] KML file not found: {args.kml}")
         return 1
 
-    waypoints = parse_kml(args.kml, args.alt)
+    waypoints = parse_kml(args.kml, args.alt, use_kml_alt=args.use_kml_alt)
     if not waypoints:
         print(f"[error] No valid waypoints found in {args.kml}")
         return 1
@@ -431,9 +434,6 @@ def run_mission(args: argparse.Namespace) -> int:
     )
     land_pt: Optional[Tuple[float, float]] = (
         parse_lat_lon(args.land) if args.land else None
-    )
-    test_person_pt: Optional[Tuple[float, float]] = (
-        parse_lat_lon(args.test_person_coord) if args.test_person_coord else None
     )
 
     if args.land_at_launch and land_pt is None:
@@ -459,11 +459,6 @@ def run_mission(args: argparse.Namespace) -> int:
         print(f"  Land coord     : lat={land_pt[0]:.7f}, lon={land_pt[1]:.7f} (--land)")
     else:
         print("  Land coord     : Return to stored takeoff/launch coordinate")
-    if test_person_pt is not None:
-        print(
-            f"  Test person    : lat={test_person_pt[0]:.7f}, lon={test_person_pt[1]:.7f} "
-            "(TESTING OVERRIDE on detection)"
-        )
     print("=" * 60)
 
     # 2. Connect to flight controller & check vision service
@@ -560,23 +555,24 @@ def run_mission(args: argparse.Namespace) -> int:
         else:
             land_wp = Waypoint(takeoff_lat, takeoff_lon, return_alt)
 
-        # Safety distance check on all waypoints + launch/land
+        # Safety distance & altitude checks on all waypoints + launch/land
+        if args.alt <= 0.0 or args.alt > args.max_alt:
+            print(f"[error] Takeoff/cruise alt {args.alt:.1f}m out of range (0, {args.max_alt:.1f}m]. Aborting.")
+            return 1
+
         if launch_pt is not None:
             d_launch = haversine_m(takeoff_lat, takeoff_lon, launch_pt[0], launch_pt[1])
             if d_launch > args.max_wp_dist:
                 print(f"[error] Launch coord is {d_launch:.0f}m away (> max {args.max_wp_dist:.0f}m). Aborting.")
                 return 1
 
-        if test_person_pt is not None:
-            d_test = haversine_m(takeoff_lat, takeoff_lon, test_person_pt[0], test_person_pt[1])
-            if d_test > args.max_wp_dist:
+        for i, wp in enumerate(explore_wps + [land_wp], 1):
+            if wp.alt <= 0.0 or wp.alt > args.max_alt:
                 print(
-                    f"[error] --test-person-coord is {d_test:.0f}m away "
-                    f"(> max {args.max_wp_dist:.0f}m). Aborting."
+                    f"[error] Waypoint {i} altitude {wp.alt:.1f}m exceeds safety cap "
+                    f"(0, {args.max_alt:.1f}m]. Aborting."
                 )
                 return 1
-
-        for i, wp in enumerate(explore_wps + [land_wp], 1):
             d = haversine_m(takeoff_lat, takeoff_lon, wp.lat, wp.lon)
             if d > args.max_wp_dist:
                 print(f"[error] Waypoint {i} is {d:.0f}m away (> max {args.max_wp_dist:.0f}m). Aborting.")
@@ -682,17 +678,12 @@ def run_mission(args: argparse.Namespace) -> int:
             # Check for first human detection
             if not person_handled and vision.first_survivor:
                 fs = vision.first_survivor
-                if test_person_pt is not None:
-                    p_lat, p_lon = test_person_pt
-                    coord_src = "TEST OVERRIDE"
-                else:
-                    p_lat = float(fs["lat"])
-                    p_lon = float(fs["lon"])
-                    coord_src = "vision"
+                p_lat = float(fs["lat"])
+                p_lon = float(fs["lon"])
                 p_alt = wp.alt
                 p_id = fs.get("id", "?")
                 print(
-                    f"\n[PERSON DETECTED] ID={p_id} ({coord_src}) marked at "
+                    f"\n[PERSON DETECTED] ID={p_id} marked at "
                     f"({p_lat:.7f}, {p_lon:.7f}) -> diverting at alt={p_alt:.1f}m!"
                 )
 
@@ -827,7 +818,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Land at --launch coordinate after completing waypoints",
     )
-    p.add_argument("--alt", type=float, default=5.0, help="Takeoff/cruise alt in meters (default 15)")
+    p.add_argument("--alt", type=float, default=15.0, help="Takeoff/cruise alt in meters (default 15)")
+    p.add_argument(
+        "--use-kml-alt",
+        action="store_true",
+        help="Use altitude values from KML instead of --alt (only if KML altitudes are relative AGL)",
+    )
     p.add_argument(
         "--conn",
         default="udpin:127.0.0.1:14552",
@@ -839,14 +835,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dwell", type=float, default=2.0, help="Waypoint dwell time in seconds")
     p.add_argument("--yaw-rate", type=float, default=45.0, help="360-deg yaw rate in deg/s (default 45)")
     p.add_argument("--vision-port", type=int, default=14560, help="pi_scout_runner UDP control port")
-    p.add_argument(
-        "--test-person-coord",
-        default=None,
-        help="TESTING ONLY: override detected person coordinate with 'lat,lon' when vision detects a human",
-    )
     p.add_argument("--min-sats", type=int, default=8, help="Minimum GPS satellites for prearm")
     p.add_argument("--max-hdop", type=float, default=2.0, help="Maximum GPS HDOP for prearm")
     p.add_argument("--max-wp-dist", type=float, default=2000.0, help="Max waypoint distance in m")
+    p.add_argument("--max-alt", type=float, default=120.0, help="Max allowed altitude in m (default 120)")
     p.add_argument("--dry-run", action="store_true", help="Parse KML and check links without flying")
     return p.parse_args()
 

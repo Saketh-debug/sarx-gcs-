@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Standalone Raspberry Pi flight script: takeoff, loiter, 360 yaw, and land.
-
+THIS IS AN UPDATED VERSION RA BETA
 Designed to be run directly on the Raspberry Pi over SSH with no GCS or
 mavlink-router required (though it can also connect to mavlink-router or SITL
 via --conn).
