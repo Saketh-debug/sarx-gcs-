@@ -1,0 +1,32 @@
+{
+  "survivors": [
+    {
+      "survivor_id": 1,
+      "latitude": 17.3852472,
+      "longitude": 78.4866636,
+      "confidence": 0.688,
+      "detection_count": 206,
+      "first_seen": 2.62,
+      "last_seen": 19.26
+    },
+    {
+      "survivor_id": 2,
+      "latitude": 17.3853546,
+      "longitude": 78.4868465,
+      "confidence": 0.479,
+      "detection_count": 166,
+      "first_seen": 2.72,
+      "last_seen": 19.26
+    },
+    {
+      "survivor_id": 3,
+      "latitude": 17.3853562,
+      "longitude": 78.4864913,
+      "confidence": 0.469,
+      "detection_count": 20,
+      "first_seen": 5.71,
+      "last_seen": 7.63
+    }
+  ],
+  "timestamp": 1796454973.6121416
+}

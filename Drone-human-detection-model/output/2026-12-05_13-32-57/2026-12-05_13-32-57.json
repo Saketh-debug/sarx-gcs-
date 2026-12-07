@@ -1,0 +1,14 @@
+{
+  "survivors": [
+    {
+      "survivor_id": 1,
+      "latitude": 17.3853637,
+      "longitude": 78.4866411,
+      "confidence": 0.493,
+      "detection_count": 205,
+      "first_seen": 2.56,
+      "last_seen": 23.04
+    }
+  ],
+  "timestamp": 1796457804.3150184
+}

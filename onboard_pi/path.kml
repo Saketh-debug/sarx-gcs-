@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+	<name>Untitled map project</name>
+	<Style id="mp_line_style">
+		<LineStyle>
+			<color>ff2dc0fb</color>
+			<width>3</width>
+		</LineStyle>
+	</Style>
+	<Placemark id="0C82E42DCF4375CCAB31">
+		<name>Path</name>
+		<styleUrl>#mp_line_style</styleUrl>
+		<LineString>
+			<coordinates>
+				78.36753171050927,17.52241470298498,0
+				78.36749011432414,17.52234888903554,0
+				78.36741847214549,17.52229363402745,0
+			</coordinates>
+		</LineString>
+	</Placemark>
+</Document>
+</kml>
