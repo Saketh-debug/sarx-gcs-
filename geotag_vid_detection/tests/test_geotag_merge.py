@@ -1,0 +1,191 @@
+"""Unit tests for features merged from the geotag branch."""
+
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import yaml
+
+from pi_scout_runner import PiScoutPipeline
+from src.core.types import BoundingBox, Detection, Geotag, Telemetry
+from src.detection.onnx_detector import OnnxPersonDetector
+from src.geometry.camera import CameraModel
+from src.geotagging.dedup_table import GlobalSurvivorTable
+from src.telemetry.mavlink_reader import PixhawkMavlinkReader
+from src.telemetry.param_logger import TelemetryParameterLogger
+from src.tracking.tracker import MultiObjectTracker
+
+
+class TestGeotagMerge(unittest.TestCase):
+    def test_calibration_file_undistorts_rays(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cal_path = Path(tmpdir) / "calib.yaml"
+            cal_data = {
+                "K": [[800.0, 0.0, 820.0], [0.0, 800.0, 616.0], [0.0, 0.0, 1.0]],
+                "D": [-0.25, 0.08, 0.0, 0.0, 0.0],
+            }
+            cal_path.write_text(yaml.safe_dump(cal_data), encoding="utf-8")
+
+            cam_cal = CameraModel.from_calibration_file(cal_path, width=1640, height=1232)
+            cam_pinhole = CameraModel(
+                width=1640,
+                height=1232,
+                hfov_deg=None,
+                camera_matrix=np.array(cal_data["K"], dtype=np.float64),
+                distortion_coeffs=[0.0, 0.0, 0.0, 0.0, 0.0],
+            )
+            # Principal point should be unaffected by radial distortion
+            np.testing.assert_allclose(cam_cal.pixel_to_ray(820.0, 616.0), [0.0, 0.0, 1.0], atol=1e-6)
+            # Off-center pixel should differ from ideal pinhole due to undistortPoints
+            ray_cal = cam_cal.pixel_to_ray(1500.0, 1100.0)
+            ray_pin = cam_pinhole.pixel_to_ray(1500.0, 1100.0)
+            self.assertGreater(np.linalg.norm(ray_cal - ray_pin), 1e-3)
+
+    def test_nadir_vs_oblique_tracker_anchor(self):
+        bbox = BoundingBox(xmin=100.0, ymin=200.0, xmax=140.0, ymax=300.0, confidence=0.9)
+        det = Detection(bbox=bbox, frame_idx=1, timestamp=0.1)
+
+        nadir_tracker = MultiObjectTracker(anchor_mode="center")
+        nadir_tracker.update([det], frame_idx=1)
+        nadir_track = next(iter(nadir_tracker.active_tracks.values()))
+        self.assertEqual((nadir_track.smooth_u, nadir_track.smooth_v), (120.0, 250.0))
+
+        oblique_tracker = MultiObjectTracker(anchor_mode="bottom_center")
+        oblique_tracker.update([det], frame_idx=1)
+        oblique_track = next(iter(oblique_tracker.active_tracks.values()))
+        self.assertEqual((oblique_track.smooth_u, oblique_track.smooth_v), (120.0, 300.0))
+
+    def test_mavlink_rangefinder_priority_and_staleness(self):
+        reader = PixhawkMavlinkReader(
+            default_altitude_m=20.0,
+            origin_lat=17.0,
+            origin_lon=78.0,
+            stale_timeout_s=1.0,
+            mock_if_missing=True,
+        )
+        now_mono = time.monotonic()
+        with reader._lock:
+            reader._lat = 17.385
+            reader._lon = 78.486
+            reader._relative_alt = 25.0
+            reader._position_time = now_mono
+            reader._gps_fix_type = 3
+            reader._gps_fix_time = now_mono
+            reader._rangefinder_m = 18.4
+            reader._rangefinder_time = now_mono
+            reader._roll_deg = 1.0
+            reader._pitch_deg = -2.0
+            reader._yaw_deg = 90.0
+            reader._attitude_time = now_mono
+
+            snap = reader._build_snapshot(time.time(), now_mono=now_mono)
+            self.assertFalse(snap.using_defaults)
+            self.assertEqual(snap.altitude_source, "rangefinder")
+            self.assertAlmostEqual(snap.altitude_agl, 18.4)
+            self.assertAlmostEqual(snap.latitude, 17.385)
+
+            # Reject GPS if fix_type < 3
+            reader._gps_fix_type = 2
+            snap_nofix = reader._build_snapshot(time.time(), now_mono=now_mono)
+            self.assertTrue(snap_nofix.using_defaults)
+            self.assertAlmostEqual(snap_nofix.latitude, 17.0)
+
+            # Expire all streams past stale_timeout_s
+            snap_stale = reader._build_snapshot(time.time(), now_mono=now_mono + 2.5)
+            self.assertTrue(snap_stale.using_defaults)
+            self.assertEqual(snap_stale.altitude_source, "default")
+            self.assertAlmostEqual(snap_stale.altitude_agl, 20.0)
+
+    def test_dedup_same_frame_guard_and_provenance(self):
+        table = GlobalSurvivorTable(dedup_radius_m=15.0, min_detections_to_confirm=2)
+        telem = Telemetry(
+            timestamp=1.0,
+            latitude=17.385,
+            longitude=78.486,
+            altitude_agl=15.0,
+            yaw_deg=0.0,
+            pitch_deg=0.0,
+            roll_deg=0.0,
+            using_defaults=True,
+            altitude_source="default",
+        )
+        gt = Geotag(
+            latitude=17.385,
+            longitude=78.486,
+            distance_from_drone_m=10.0,
+            east_offset_m=0.0,
+            north_offset_m=10.0,
+            confidence=0.8,
+            ray_grazing_angle_deg=53.1,
+        )
+        s1 = table.process_geotag(gt, 1.0, track_id=1, track_length=2, frame_idx=10, telemetry=telem, image_timestamp_utc="2026-12-07T00:00:00.000+00:00")
+        self.assertIsNotNone(s1)
+        self.assertEqual(s1.detection_count, 1)
+        # Same frame_idx should not increment detection_count
+        s1_dup = table.process_geotag(gt, 1.0, track_id=1, track_length=2, frame_idx=10, telemetry=telem)
+        self.assertEqual(s1_dup.detection_count, 1)
+        self.assertTrue(s1.using_defaults)
+        self.assertEqual(len(s1.detection_records), 1)
+
+    def test_param_logger_writes_json_on_close(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            logger = TelemetryParameterLogger(tmpdir, flush_interval=1)
+            snap = Telemetry(
+                timestamp=1.0,
+                latitude=17.385,
+                longitude=78.486,
+                altitude_agl=12.5,
+                yaw_deg=45.0,
+                pitch_deg=-1.0,
+                roll_deg=2.0,
+                using_defaults=False,
+                altitude_source="rangefinder",
+            )
+            logger.log(snap, frame_id=1, image_timestamp_utc="2026-12-07T00:00:00.000+00:00")
+            logger.close()
+
+            for name in ("altitude", "yaw", "roll", "pitch", "gps"):
+                data = json.loads((Path(tmpdir) / f"{name}.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(data), 1)
+                self.assertEqual(data[0]["frame_id"], 1)
+
+    def test_auto_detector_falls_back_to_onnx_when_ncnn_missing(self):
+        pipeline = PiScoutPipeline({
+            "detection": {
+                "backend": "auto",
+                "model_path": "models/nonexistent_ncnn_model",
+                "fallback_onnx_path": "models/yolo11n_480.onnx",
+                "imgsz": 640,
+            }
+        })
+        detector = pipeline._create_detector()
+        self.assertIsInstance(detector, OnnxPersonDetector)
+
+    def test_mjpg_crash_safe_video_writer(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipeline = PiScoutPipeline({
+                "output": {
+                    "directory": tmpdir,
+                    "record_video": True,
+                    "video_codec": "MJPG",
+                    "video_extension": ".mkv",
+                }
+            })
+            pipeline._frame_width = 320
+            pipeline._frame_height = 240
+            pipeline.video_out_path = str(Path(tmpdir) / "test.mkv")
+            writer = pipeline._open_video_writer()
+            self.assertIsNotNone(writer)
+            self.assertTrue(writer.isOpened())
+            writer.write(np.zeros((240, 320, 3), dtype=np.uint8))
+            writer.release()
+            self.assertTrue(Path(pipeline.video_out_path).exists())
+            self.assertGreater(Path(pipeline.video_out_path).stat().st_size, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

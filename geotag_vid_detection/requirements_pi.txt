@@ -1,0 +1,11 @@
+# Raspberry Pi Embedded Production Dependencies for NIDAR Scout
+# Supports NCNN primary inference (ultralytics + ncnn) and ONNX Runtime fallback.
+
+numpy>=1.24.0,<2.2.0
+opencv-python-headless>=4.8.0
+onnxruntime>=1.16.0
+ultralytics>=8.3.0
+ncnn>=1.0.20240820
+pymavlink>=2.4.40
+pyserial>=3.5
+pyyaml>=6.0

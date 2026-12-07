@@ -1,0 +1,867 @@
+"""
+================================================================================
+ NIDAR SCOUT DRONE - RASPBERRY PI REAL-TIME EMBEDDED GEOTAGGING RUNNER
+================================================================================
+Optimized companion computer runner for Raspberry Pi 4 / Pi 5:
+- Fully configurable via config/scout_config.yaml or CLI arguments (no hardcoding)
+- Supports Direct USB to Cube Orange (/dev/ttyACM0), UART (/dev/serial0), or Auto-detect
+- Baudrate variable (default 115200)
+- Zero PyTorch overhead: Pure ONNX Runtime person detector (class 0 only)
+- Zero camera lag: Threaded frame grabber flushes hardware queues continuously
+- Zero telemetry jitter: Background MAVLink thread continuously syncs Pixhawk
+- Accurate ray-casting: Computes true ground WGS84 GPS coordinates
+- Deduplication: Merges multiple detections into unique survivor targets
+- Live output: Streams to terminal, JSON, and CSV for ground control & delivery drones
+"""
+
+import os
+import sys
+import time
+import json
+import csv
+import signal
+import socket
+import threading
+import argparse
+from datetime import datetime, timezone
+from typing import Optional, List, Dict, Any
+import cv2
+import numpy as np
+
+# Ensure project root is in sys.path
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__))))
+
+from src.core.types import Telemetry, Geotag
+from src.geometry.camera import CameraModel
+from src.geometry.raycast import RayCastEngine
+from src.detection.base import BaseDetector
+from src.detection.onnx_detector import OnnxPersonDetector
+from src.detection.ncnn_detector import NcnnPersonDetector
+from src.tracking.tracker import MultiObjectTracker
+from src.geotagging.dedup_table import GlobalSurvivorTable, SurvivorTarget
+from src.telemetry.mavlink_reader import PixhawkMavlinkReader
+from src.telemetry.param_logger import TelemetryParameterLogger
+from src.camera.threaded_capture import ThreadedCamera
+
+
+def _has_display() -> bool:
+    return sys.platform == "win32" or bool(
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    )
+
+
+def load_yaml_config(config_path: str = "config/scout_config.yaml") -> Dict[str, Any]:
+    """Loads default parameters from YAML config file if present."""
+    if not os.path.exists(config_path):
+        # Fallback to parent path check
+        alt_path = os.path.join(os.path.dirname(__file__), config_path)
+        if os.path.exists(alt_path):
+            config_path = alt_path
+        else:
+            return {}
+
+    try:
+        import yaml
+        with open(config_path, "r") as f:
+            return yaml.safe_load(f) or {}
+    except Exception as e:
+        print(f"[Config] Warning: Could not parse {config_path}: {e}")
+        return {}
+
+
+class PiScoutPipeline:
+    def __init__(self, cfg: Dict[str, Any]):
+        self.cfg = cfg
+
+        # Connection settings
+        conn = cfg.get("connection", {})
+        self.mavlink_port = conn.get("port", "/dev/ttyACM0")
+        self.mavlink_baud = int(conn.get("baudrate", 115200))
+        self.timeout_s = float(conn.get("timeout_s", 10.0))
+        self.stale_timeout_s = float(conn.get("stale_timeout_s", 2.0))
+        self.stream_rates_hz = conn.get("stream_rates_hz")
+        self.mock_telem = bool(conn.get("fallback_if_unconnected", True))
+
+        # Flight settings
+        flt = cfg.get("flight", {})
+        self.default_alt_agl = float(flt.get("default_altitude_agl_m", 20.0))
+        self.default_speed = float(flt.get("default_speed_mps", 5.0))
+        self.origin_lat = float(flt.get("origin_lat", 17.385044))
+        self.origin_lon = float(flt.get("origin_lon", 78.486671))
+
+        # Camera settings
+        cam = cfg.get("camera", {})
+        self.camera_source = cam.get("source", 0)
+        self.camera_backend = str(cam.get("backend", "auto")).lower()
+        self.camera_width = int(cam.get("width", 1640))
+        self.camera_height = int(cam.get("height", 1232))
+        self.camera_tilt_deg = float(cam.get("mount_pitch_deg", -30.0))
+        self.camera_roll_deg = float(cam.get("mount_roll_deg", 0.0))
+        self.camera_yaw_deg = float(cam.get("mount_yaw_deg", 0.0))
+        self.hfov_deg = float(cam.get("hfov_deg", 62.2))
+        self.calibration_file = cam.get("calibration_file")
+        self.shutter_us = int(cam.get("shutter_us", 0))
+        self.exposure_mode = str(cam.get("exposure_mode", "sport"))
+        self.analogue_gain = float(cam.get("analogue_gain", 0.0))
+        self.invert_vertical = bool(cam.get("invert_vertical", False))
+
+        # Detection settings
+        det = cfg.get("detection", {})
+        self.det_backend = str(det.get("backend", "auto")).lower()
+        self.model_path = det.get("model_path", "models/yolo11n_ncnn_model")
+        self.fallback_onnx_path = det.get("fallback_onnx_path", "models/yolo11n_480.onnx")
+        self.imgsz = int(det.get("imgsz", 640))
+        self.confidence_thresh = float(det.get("confidence_threshold", 0.25))
+        self.nms_thresh = float(det.get("nms_threshold", 0.45))
+        self.num_threads = int(det.get("cpu_threads", 4))
+        self.target_fps = float(det.get("target_fps", 10.0))
+
+        # Geotagging settings
+        geo = cfg.get("geotagging", {})
+        self.dedup_radius_m = float(geo.get("dedup_radius_m", 12.0))
+        self.min_detections = int(geo.get("min_detections_to_confirm", 3))
+        self.max_usable_range = float(geo.get("max_usable_range_m", 75.0))
+        self.min_grazing_angle_deg = float(geo.get("min_grazing_angle_deg", 20.0))
+        self.max_bank_deg = float(geo.get("max_bank_deg", 20.0))
+        self.max_pitch_deg = float(geo.get("max_pitch_deg", 25.0))
+
+        # Output settings: each active detection/recording session gets a unique timestamped subfolder
+        out = cfg.get("output", {})
+        self.base_output_dir = out.get("directory", "output")
+        self.headless = bool(out.get("headless", True))
+        if not self.headless and not _has_display():
+            print("[WARN] No display detected; forcing headless output.")
+            self.headless = True
+        self.save_video = bool(out.get("record_video", True))
+        self.video_filename_cfg = out.get("video_filename") or ""
+        self.video_codec = str(out.get("video_codec", "MJPG")).strip() or "MJPG"
+        ext = str(out.get("video_extension", ".mkv")).strip() or ".mkv"
+        self.video_extension = ext if ext.startswith(".") else f".{ext}"
+        self.live_json_filename_cfg = out.get("live_json_filename") or ""
+        self.live_csv_filename_cfg = out.get("live_csv_filename") or ""
+        self.update_interval_s = float(out.get("update_interval_s", 2.0))
+        self.telemetry_log_flush_interval = int(out.get("telemetry_log_flush_interval", 10))
+        self.output_dir = self.base_output_dir
+        self.live_json_path = ""
+        self.live_csv_path = ""
+        self.video_out_path = ""
+        self._last_export_time = 0.0
+
+        # Standby / remote control settings
+        self.standby = bool(cfg.get("standby", False))
+        self.ctrl_port = int(cfg.get("ctrl_port", 14560))
+        self.max_frames = cfg.get("max_frames")
+        self.detecting = not self.standby
+        self._ctrl_lock = threading.Lock()
+        self._ctrl_sock: Optional[socket.socket] = None
+        self._frame_width = self.camera_width
+        self._frame_height = self.camera_height
+
+        self.running = False
+        self.camera: Optional[ThreadedCamera] = None
+        self.mavlink: Optional[PixhawkMavlinkReader] = None
+        self.detector: Optional[BaseDetector] = None
+        self.tracker: Optional[MultiObjectTracker] = None
+        self.engine: Optional[RayCastEngine] = None
+        self.survivor_table: Optional[GlobalSurvivorTable] = None
+        self.param_logger: Optional[TelemetryParameterLogger] = None
+        self.video_writer: Optional[cv2.VideoWriter] = None
+
+    def _create_detector(self) -> BaseDetector:
+        """Creates NCNN detector (primary) with ONNX Runtime fallback."""
+        backend = self.det_backend
+        if backend == "onnx" or (backend == "auto" and str(self.model_path).lower().endswith(".onnx")):
+            print(f"[3/5] Loading ONNX Person Detector: {self.model_path} (threads: {self.num_threads})...")
+            return OnnxPersonDetector(
+                model_path=self.model_path,
+                confidence_threshold=self.confidence_thresh,
+                nms_threshold=self.nms_thresh,
+                num_threads=self.num_threads,
+            )
+
+        if backend == "ncnn":
+            print(f"[3/5] Loading NCNN Person Detector: {self.model_path} (imgsz: {self.imgsz})...")
+            return NcnnPersonDetector(
+                model_path=self.model_path,
+                confidence_threshold=self.confidence_thresh,
+                nms_threshold=self.nms_thresh,
+                imgsz=self.imgsz,
+            )
+
+        # Auto: prefer NCNN, fall back to ONNX Runtime
+        try:
+            print(f"[3/5] Loading NCNN Person Detector: {self.model_path} (imgsz: {self.imgsz})...")
+            return NcnnPersonDetector(
+                model_path=self.model_path,
+                confidence_threshold=self.confidence_thresh,
+                nms_threshold=self.nms_thresh,
+                imgsz=self.imgsz,
+            )
+        except (FileNotFoundError, ImportError, OSError) as exc:
+            print(f"[WARN] NCNN detector unavailable ({exc}); falling back to ONNX: {self.fallback_onnx_path}")
+            return OnnxPersonDetector(
+                model_path=self.fallback_onnx_path,
+                confidence_threshold=self.confidence_thresh,
+                nms_threshold=self.nms_thresh,
+                num_threads=self.num_threads,
+            )
+
+    @property
+    def _anchor_mode(self) -> str:
+        return "center" if self.camera_tilt_deg <= -75.0 else "bottom_center"
+
+    def initialize(self):
+        print("\n" + "=" * 78)
+        print(" INITIALIZING PI SCOUT EMBEDDED PIPELINE")
+        print("=" * 78)
+
+        # 1. Start Threaded Camera Grabber
+        print(f"[1/5] Initializing Camera Stream from source: {self.camera_source} (backend: {self.camera_backend})...")
+        self.camera = ThreadedCamera(
+            source=self.camera_source,
+            width=self.camera_width,
+            height=self.camera_height,
+            target_fps=self.target_fps,
+            shutter_us=self.shutter_us,
+            exposure_mode=self.exposure_mode,
+            analogue_gain=self.analogue_gain,
+            invert_vertical=self.invert_vertical,
+            backend=self.camera_backend,
+        )
+        self.camera.start()
+        
+        # Camera sensor warm-up (wait up to 2.5s for first valid frame)
+        t_cam_wait = time.time()
+        while time.time() - t_cam_wait < 2.5:
+            has_frame, frame, _, _ = self.camera.read_latest()
+            if has_frame and frame is not None:
+                break
+            time.sleep(0.1)
+
+        width = self.camera.actual_width
+        height = self.camera.actual_height
+        self._frame_width = width
+        self._frame_height = height
+        print(f"      Camera Ready: {width}x{height} @ {self.camera.actual_fps:.1f} FPS")
+
+        # 2. Start Asynchronous MAVLink Receiver
+        print(f"[2/5] Initializing MAVLink connection ({self.mavlink_port} @ {self.mavlink_baud} baud)...")
+        self.mavlink = PixhawkMavlinkReader(
+            connection_string=self.mavlink_port,
+            baudrate=self.mavlink_baud,
+            stream_rate_hz=20,
+            default_altitude_m=self.default_alt_agl,
+            default_speed_mps=self.default_speed,
+            origin_lat=self.origin_lat,
+            origin_lon=self.origin_lon,
+            mock_if_missing=self.mock_telem,
+            timeout_s=self.timeout_s,
+            stale_timeout_s=self.stale_timeout_s,
+            stream_rates_hz=self.stream_rates_hz,
+        )
+        self.mavlink.start()
+
+        # 3. Load Person Detector (NCNN primary, ONNX fallback)
+        self.detector = self._create_detector()
+
+        # 4. Geometry & Ray-Cast Engine
+        if self.calibration_file:
+            cal_path = self.calibration_file
+            if not os.path.isabs(cal_path) and not os.path.exists(cal_path):
+                cal_path = os.path.join(os.path.dirname(__file__), cal_path)
+            print(f"[4/5] Initializing Ray-Cast Engine from calibration: {cal_path} (Cam Tilt: {self.camera_tilt_deg}°)...")
+            cam_model = CameraModel.from_calibration_file(cal_path, width=width, height=height)
+        else:
+            print(f"[4/5] Initializing Ray-Cast Engine (FOV: {self.hfov_deg}°, Cam Tilt: {self.camera_tilt_deg}°)...")
+            cam_model = CameraModel(width=width, height=height, hfov_deg=self.hfov_deg)
+        self.engine = RayCastEngine(
+            camera=cam_model,
+            mount_pitch_deg=self.camera_tilt_deg,
+            mount_roll_deg=self.camera_roll_deg,
+            mount_yaw_deg=self.camera_yaw_deg,
+            max_usable_range_m=self.max_usable_range,
+            min_grazing_angle_deg=self.min_grazing_angle_deg,
+        )
+
+        # 5. Tracker & Deduplication Table
+        print(f"[5/5] Initializing Tracker ({self._anchor_mode}) & Survivor Dedup Table (Radius: {self.dedup_radius_m}m)...")
+        self.tracker = MultiObjectTracker(
+            iou_threshold=0.25,
+            min_hits_to_confirm=self.min_detections,
+            anchor_mode=self._anchor_mode,
+        )
+        self.survivor_table = GlobalSurvivorTable(
+            dedup_radius_m=self.dedup_radius_m,
+            min_detections_to_confirm=self.min_detections,
+        )
+
+        # Start local UDP control server for GCS / Autonomy FSM triggers
+        self._start_ctrl_server()
+
+        if self.detecting:
+            self._start_session()
+        else:
+            print("      [STANDBY] Camera & ONNX model warm. Waiting for START command (GCS or Mission)...")
+
+        print("=" * 78)
+        print(" SCOUT PIPELINE ONLINE & READY FOR FLIGHT")
+        print("=" * 78 + "\n")
+
+    def _start_session(self) -> None:
+        """Opens a new timestamped output folder + VideoWriter and enables detection."""
+        with self._ctrl_lock:
+            if self.video_writer is not None:
+                self.detecting = True
+                return
+            run_timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+            self.output_dir = os.path.join(self.base_output_dir, run_timestamp)
+            os.makedirs(self.output_dir, exist_ok=True)
+            self.live_json_path = os.path.join(self.output_dir, self.live_json_filename_cfg or f"{run_timestamp}.json")
+            self.live_csv_path = os.path.join(self.output_dir, self.live_csv_filename_cfg or f"{run_timestamp}.csv")
+            video_name = self.video_filename_cfg or f"{run_timestamp}{self.video_extension}"
+            self.video_out_path = os.path.join(self.output_dir, video_name)
+
+            self.tracker = MultiObjectTracker(
+                iou_threshold=0.25,
+                min_hits_to_confirm=self.min_detections,
+                anchor_mode=self._anchor_mode,
+            )
+            self.survivor_table = GlobalSurvivorTable(
+                dedup_radius_m=self.dedup_radius_m,
+                min_detections_to_confirm=self.min_detections,
+            )
+            self.param_logger = TelemetryParameterLogger(
+                self.output_dir,
+                flush_interval=self.telemetry_log_flush_interval,
+            )
+            self._last_export_time = 0.0
+
+            if self.save_video:
+                self.video_writer = self._open_video_writer()
+                print(f"[Vision] Recording started ({self.video_codec}) -> {self.video_out_path}", flush=True)
+            else:
+                print(f"[Vision] Detection started (video recording disabled)", flush=True)
+            self.detecting = True
+
+    def _open_video_writer(self) -> Optional[cv2.VideoWriter]:
+        """Opens crash-safe VideoWriter (MJPG .mkv with .avi and mp4v fallbacks)."""
+        fps = min(15.0, self.target_fps)
+        size = (self._frame_width, self._frame_height)
+        candidates = [(self.video_out_path, self.video_codec)]
+        stem = os.path.splitext(self.video_out_path)[0]
+        if not self.video_out_path.lower().endswith(".avi"):
+            candidates.append((f"{stem}.avi", "MJPG"))
+        if not self.video_out_path.lower().endswith(".mp4"):
+            candidates.append((f"{stem}.mp4", "mp4v"))
+
+        for path, codec in candidates:
+            fourcc = cv2.VideoWriter_fourcc(*codec[:4])
+            writer = cv2.VideoWriter(path, fourcc, fps, size)
+            if writer.isOpened():
+                if path != self.video_out_path:
+                    print(f"[WARN] VideoWriter could not open {self.video_out_path}; using {path} ({codec})")
+                    self.video_out_path = path
+                return writer
+            writer.release()
+
+        print(f"[WARN] Could not open any VideoWriter for {self.video_out_path}; video recording disabled.")
+        return None
+
+    def _stop_session(self) -> None:
+        """Pauses detection, exports final JSON/CSV, and finalizes the .mp4 file."""
+        with self._ctrl_lock:
+            was_detecting = self.detecting
+            self.detecting = False
+            if self.video_writer is not None:
+                self.video_writer.release()
+                self.video_writer = None
+                print(f"[Vision] Recording stopped & saved -> {self.video_out_path}", flush=True)
+            elif was_detecting:
+                print("[Vision] Detection paused -> entering STANDBY", flush=True)
+            if was_detecting and self.survivor_table and self.live_json_path:
+                confirmed = self.survivor_table.get_confirmed_survivors()
+                self._export_live_survivors(confirmed)
+            if self.param_logger is not None:
+                self.param_logger.close()
+                self.param_logger = None
+
+    def _start_ctrl_server(self) -> None:
+        """Listens on localhost UDP for start/stop/status commands from autonomy FSM."""
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", self.ctrl_port))
+            sock.settimeout(0.5)
+            self._ctrl_sock = sock
+        except Exception as e:
+            print(f"[Vision] Warning: could not bind control port 127.0.0.1:{self.ctrl_port}: {e}")
+            return
+
+        def _loop():
+            while self._ctrl_sock is not None:
+                try:
+                    data, addr = self._ctrl_sock.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                except Exception:
+                    break
+                try:
+                    msg = json.loads(data.decode("utf-8"))
+                except Exception:
+                    continue
+                cmd = msg.get("cmd")
+                if cmd == "start":
+                    self._start_session()
+                elif cmd == "stop":
+                    self._stop_session()
+                confirmed = self.survivor_table.get_confirmed_survivors() if self.survivor_table else []
+                first_s = None
+                if confirmed:
+                    s0 = confirmed[0]
+                    first_s = {
+                        "id": s0.survivor_id,
+                        "lat": round(s0.latitude, 7),
+                        "lon": round(s0.longitude, 7),
+                    }
+                reply = json.dumps({
+                    "active": self.detecting,
+                    "recording": self.video_writer is not None,
+                    "survivors": len(confirmed),
+                    "first_survivor": first_s,
+                }).encode("utf-8")
+                try:
+                    self._ctrl_sock.sendto(reply, addr)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_loop, daemon=True, name="Vision-Ctrl").start()
+        print(f"      Control IPC listening on udp:127.0.0.1:{self.ctrl_port}")
+
+    def run(self):
+        def _handle_sigterm(signum, frame):
+            print("\n[!] SIGTERM received, shutting down cleanly...")
+            self.running = False
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
+        frame_count = 0
+        t_start = time.time()
+        last_survivor_count = 0
+        last_cam_warn = time.time()
+        min_frame_time = 1.0 / max(1.0, self.target_fps)
+
+        try:
+            self.initialize()
+            self.running = True
+            while self.running:
+                if self.max_frames is not None and frame_count >= int(self.max_frames):
+                    break
+                t0 = time.time()
+
+                # 1. Fetch Latest Camera Frame (Zero Lag)
+                has_frame, frame, raw_idx, f_time = self.camera.read_latest()
+                if not has_frame or frame is None:
+                    if self.camera.is_video_file and not self.camera.is_alive():
+                        print("[i] End of video stream reached.")
+                        break
+                    if time.time() - last_cam_warn > 4.0:
+                        print(f"[*] Waiting for camera frames from source {self.camera_source} (is camera plugged in?)...")
+                        last_cam_warn = time.time()
+                    time.sleep(0.02)
+                    continue
+
+                if not self.detecting:
+                    if not self.headless:
+                        cv2.putText(
+                            frame, "STANDBY - WAITING FOR START COMMAND",
+                            (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 215, 255), 2,
+                        )
+                        cv2.imshow("NIDAR Pi Scout Live", frame)
+                        if cv2.waitKey(1) & 0xFF == ord('q'):
+                            break
+                    time.sleep(0.08)
+                    continue
+
+                frame_count += 1
+                timestamp = f_time - t_start
+                frame_timestamp_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+                # 2. Fetch Pixhawk Telemetry synced to frame capture timestamp
+                telem = self.mavlink.get_telemetry_at(f_time)
+                if telem is None:
+                    telem = Telemetry(
+                        timestamp=timestamp,
+                        latitude=self.origin_lat,
+                        longitude=self.origin_lon,
+                        altitude_agl=self.default_alt_agl,
+                        yaw_deg=0.0,
+                        pitch_deg=0.0,
+                        roll_deg=0.0,
+                        ground_speed=self.default_speed,
+                        using_defaults=True,
+                        altitude_source="default",
+                    )
+
+                if self.param_logger is not None:
+                    self.param_logger.log(telem, frame_count, frame_timestamp_utc)
+
+                # 3. Detect Persons
+                detections = self.detector.detect(frame, frame_idx=frame_count, timestamp=timestamp)
+
+                # 4. Multi-Object Tracking across consecutive frames
+                active_tracks = self.tracker.update(detections, frame_count)
+
+                # 5. Ray-Casting & Spatial Deduplication (skip during steep banked turns)
+                confirmed_in_frame = []
+                attitude_stable = (
+                    abs(telem.roll_deg) <= self.max_bank_deg
+                    and abs(telem.pitch_deg) <= self.max_pitch_deg
+                )
+                if attitude_stable:
+                    for track in active_tracks:
+                        geotag = self.engine.pixel_to_geotag(
+                            track.smooth_u,
+                            track.smooth_v,
+                            telem,
+                            custom_mount_pitch_deg=self.camera_tilt_deg,
+                        )
+                        if geotag:
+                            det_conf = track.history[-1].bbox.confidence if track.history else geotag.confidence
+                            survivor = self.survivor_table.process_geotag(
+                                geotag,
+                                timestamp,
+                                track.track_id,
+                                track.total_frames,
+                                frame_idx=frame_count,
+                                telemetry=telem,
+                                image_timestamp_utc=frame_timestamp_utc,
+                                detection_confidence=det_conf,
+                            )
+                            confirmed_in_frame.append((track, geotag, survivor))
+
+                # 6. Check for newly confirmed survivors and broadcast (throttled updates)
+                confirmed_survivors = self.survivor_table.get_confirmed_survivors()
+                if len(confirmed_survivors) > last_survivor_count:
+                    new_count = len(confirmed_survivors) - last_survivor_count
+                    for c in confirmed_survivors[-new_count:]:
+                        print(
+                            f"\033[92m[SURVIVOR CONFIRMED] ID: #{c.survivor_id:02d} | "
+                            f"GPS: ({c.latitude:.7f}, {c.longitude:.7f}) | "
+                            f"Conf: {c.confidence:.2f} | Detections: {c.detection_count} | "
+                            f"Defaults: {c.using_defaults}\033[0m"
+                        )
+                    last_survivor_count = len(confirmed_survivors)
+                    self._export_live_survivors(confirmed_survivors)
+                    self._last_export_time = time.monotonic()
+                elif confirmed_survivors and (time.monotonic() - self._last_export_time) >= self.update_interval_s:
+                    self._export_live_survivors(confirmed_survivors)
+                    self._last_export_time = time.monotonic()
+
+                # 7. Render Visualization / Video Recording
+                with self._ctrl_lock:
+                    if self.detecting and (self.save_video or not self.headless):
+                        self._annotate_frame(frame, detections, confirmed_in_frame, telem, timestamp, len(confirmed_survivors))
+
+                        if self.video_writer:
+                            self.video_writer.write(frame)
+
+                        if not self.headless:
+                            cv2.imshow("NIDAR Pi Scout Live", frame)
+                            if cv2.waitKey(1) & 0xFF == ord('q'):
+                                break
+
+                # 8. Adaptive CPU Throttling (Preserve Pi Thermals on live camera)
+                if not self.camera.is_video_file:
+                    elapsed = time.time() - t0
+                    sleep_needed = min_frame_time - elapsed
+                    if sleep_needed > 0:
+                        time.sleep(sleep_needed)
+
+                if frame_count == 1 or frame_count % 30 == 0:
+                    actual_fps = frame_count / max(0.1, time.time() - t_start)
+                    inf_ms = getattr(self.detector, "last_inference_ms", 0.0)
+                    telem_mode = "DEFAULT" if telem.using_defaults else "LIVE"
+                    print(
+                        f"  [Status] Frames: {frame_count:04d} | "
+                        f"Speed: {actual_fps:.1f} FPS (inf {inf_ms:.1f}ms) | "
+                        f"Alt AGL: {telem.altitude_agl:.1f}m ({telem.altitude_source}) | "
+                        f"Telem: {telem_mode} | "
+                        f"Attitude (P/R/Y): {telem.pitch_deg:.1f}°/{telem.roll_deg:.1f}°/{telem.yaw_deg:.0f}° | "
+                        f"Survivors: {len(confirmed_survivors)}"
+                    )
+
+        except KeyboardInterrupt:
+            print("\n[!] User interrupted mission.")
+        finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            self.shutdown()
+
+    def _export_live_survivors(self, survivors: List[SurvivorTarget]):
+        """Exports real-time JSON and CSV for delivery drones & ground control station."""
+        data = [
+            {
+                "survivor_id": s.survivor_id,
+                "latitude": round(s.latitude, 7),
+                "longitude": round(s.longitude, 7),
+                "confidence": round(s.confidence, 3),
+                "detection_count": s.detection_count,
+                "first_seen": round(s.first_detected_ts, 2),
+                "last_seen": round(s.last_detected_ts, 2),
+                "using_defaults": s.using_defaults,
+                "image_timestamp_utc": s.image_timestamp_utc,
+                "gps_timestamp_utc": s.gps_timestamp_utc,
+                "detections": s.detection_records,
+            }
+            for s in survivors
+        ]
+        temp_json = self.live_json_path + ".tmp"
+        with open(temp_json, "w") as f:
+            json.dump({"survivors": data, "timestamp": time.time()}, f, indent=2)
+        os.replace(temp_json, self.live_json_path)
+
+        temp_csv = self.live_csv_path + ".tmp"
+        with open(temp_csv, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "id", "latitude", "longitude", "confidence", "detections",
+                "first_seen", "last_seen", "using_defaults", "image_timestamp_utc", "gps_timestamp_utc",
+            ])
+            for s in survivors:
+                writer.writerow([
+                    s.survivor_id,
+                    f"{s.latitude:.7f}",
+                    f"{s.longitude:.7f}",
+                    f"{s.confidence:.2f}",
+                    s.detection_count,
+                    f"{s.first_detected_ts:.2f}",
+                    f"{s.last_detected_ts:.2f}",
+                    s.using_defaults,
+                    s.image_timestamp_utc or "",
+                    s.gps_timestamp_utc or "",
+                ])
+        os.replace(temp_csv, self.live_csv_path)
+
+    def _annotate_frame(self, frame, detections, confirmed_geotags, telem, timestamp, survivor_count):
+        h, w = frame.shape[:2]
+        # Top HUD bar
+        cv2.rectangle(frame, (0, 0), (w, 36), (20, 25, 35), -1)
+        telem_tag = "DEFAULT/SIM" if telem.using_defaults else "LIVE"
+        hud_color = (0, 80, 255) if telem.using_defaults else (50, 240, 240)
+        hud_str = (
+            f"NIDAR SCOUT [{telem_tag}] | T: {timestamp:05.1f}s | "
+            f"GPS: ({telem.latitude:.6f}, {telem.longitude:.6f}) | "
+            f"ALT: {telem.altitude_agl:.1f}m ({telem.altitude_source}) | "
+            f"SURVIVORS: {survivor_count}"
+        )
+        cv2.putText(frame, hud_str, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, hud_color, 2)
+
+        for d in detections:
+            b = d.bbox
+            x1, y1, x2, y2 = int(b.xmin), int(b.ymin), int(b.xmax), int(b.ymax)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 220, 0), 2)
+
+        for track, geotag, survivor in confirmed_geotags:
+            u, v = int(track.smooth_u), int(track.smooth_v)
+            cv2.circle(frame, (u, v), 5, (0, 0, 255), -1)
+            sid = f"Survivor #{survivor.survivor_id}" if survivor else f"Track #{track.track_id}"
+            label = f"{sid} ({geotag.latitude:.6f}, {geotag.longitude:.6f})"
+            cv2.putText(frame, label, (u - 10, v + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 220, 50), 1)
+
+    def shutdown(self):
+        print("\n" + "=" * 78)
+        print(" SHUTTING DOWN PI SCOUT PIPELINE")
+        print("=" * 78)
+
+        if self._ctrl_sock:
+            try:
+                self._ctrl_sock.close()
+            except Exception:
+                pass
+            self._ctrl_sock = None
+        if self.camera:
+            self.camera.stop()
+        if self.mavlink:
+            self.mavlink.stop()
+        if self.video_writer:
+            self.video_writer.release()
+            self.video_writer = None
+        if self.param_logger is not None:
+            self.param_logger.close()
+            self.param_logger = None
+        if not self.headless:
+            cv2.destroyAllWindows()
+
+        confirmed = self.survivor_table.get_confirmed_survivors() if self.survivor_table else []
+        if self.live_json_path and self.live_csv_path:
+            self._export_live_survivors(confirmed)
+
+        print(f"[+] Total Unique Confirmed Survivors Identified: {len(confirmed)}")
+        for s in confirmed:
+            print(
+                f"   Survivor #{s.survivor_id:02d}: "
+                f"Lat={s.latitude:.7f}, Lon={s.longitude:.7f} | "
+                f"Confidence={s.confidence:.2f} | Frames={s.detection_count}"
+            )
+        print(f"[+] Target files written to folder: {self.output_dir}")
+        print(f"    - JSON:  {self.live_json_path}")
+        print(f"    - CSV:   {self.live_csv_path}")
+        if self.save_video:
+            print(f"    - Video: {self.video_out_path}")
+        print("=" * 78 + "\n")
+
+
+def build_arg_parser(defaults: Dict[str, Any]) -> argparse.ArgumentParser:
+    conn = defaults.get("connection", {})
+    flt = defaults.get("flight", {})
+    cam = defaults.get("camera", {})
+    det = defaults.get("detection", {})
+    geo = defaults.get("geotagging", {})
+    out = defaults.get("output", {})
+
+    parser = argparse.ArgumentParser(description="NIDAR Scout Drone Embedded Runner")
+    parser.add_argument("--config", default="config/scout_config.yaml", help="Path to YAML configuration file")
+
+    # Connection overrides
+    parser.add_argument("--port", default=conn.get("port", "/dev/ttyACM0"),
+                        help="MAVLink port (/dev/ttyACM0, /dev/serial0, /dev/ttyUSB0, COMx, or auto)")
+    parser.add_argument("--baud", type=int, default=conn.get("baudrate", 115200),
+                        help="MAVLink baud rate (default: 115200)")
+
+    # Camera overrides
+    parser.add_argument("--source", default=str(cam.get("source", 0)),
+                        help="Camera index (0, 1), /dev/video0, or video file path (.mp4)")
+    parser.add_argument("--tilt", type=float, default=cam.get("mount_pitch_deg", -30.0),
+                        help="Camera mount tilt angle below horizon in degrees (e.g. -30.0)")
+    parser.add_argument("--hfov", type=float, default=cam.get("hfov_deg", 62.2),
+                        help="Camera horizontal FOV in degrees (IMX219 standard: 62.2, wide: 120.0)")
+    parser.add_argument("--shutter", type=int, default=cam.get("shutter_us", 0),
+                        help="CSI camera shutter speed in microseconds (0 = auto-sport, e.g. 2000 = 1/500s)")
+    parser.add_argument("--gain", type=float, default=cam.get("analogue_gain", 0.0),
+                        help="Analogue gain when using fixed --shutter > 0 (0.0 = default 4.0x)")
+    parser.add_argument("--invert-vertical", dest="invert_vertical", action="store_true",
+                        default=bool(cam.get("invert_vertical", False)),
+                        help="Flip camera frames vertically (use when camera is mounted upside down)")
+    parser.add_argument("--no-invert-vertical", dest="invert_vertical", action="store_false",
+                        help="Disable vertical camera flip")
+
+    # Flight overrides
+    parser.add_argument("--alt", type=float, default=flt.get("default_altitude_agl_m", 20.0),
+                        help="Default fallback altitude AGL in meters")
+    parser.add_argument("--speed", type=float, default=flt.get("default_speed_mps", 5.0),
+                        help="Default fallback flight speed in m/s")
+
+    # Detection & performance overrides
+    parser.add_argument("--backend", default=det.get("backend", "auto"),
+                        choices=["auto", "ncnn", "onnx"],
+                        help="Detection backend: auto (NCNN primary, ONNX fallback), ncnn, or onnx")
+    parser.add_argument("--model", default=det.get("model_path", "models/yolo11n_ncnn_model"),
+                        help="Path to NCNN model directory or ONNX model")
+    parser.add_argument("--imgsz", type=int, default=det.get("imgsz", 640),
+                        help="Square inference input size for NCNN (multiple of 32)")
+    parser.add_argument("--fps", type=float, default=det.get("target_fps", 10.0),
+                        help="Target inference processing FPS to protect Pi thermals")
+    parser.add_argument("--threads", type=int, default=det.get("cpu_threads", 4),
+                        help="CPU threads for ONNX runtime (default: 4)")
+    parser.add_argument("--conf", type=float, default=det.get("confidence_threshold", 0.25),
+                        help="YOLO person confidence threshold (default: 0.25)")
+    parser.add_argument("--calibration", default=cam.get("calibration_file"),
+                        help="Optional YAML camera calibration file with K and D")
+    parser.add_argument("--resolution", default=None,
+                        help="Override camera resolution (e.g. 720, 1080, or WIDTHxHEIGHT)")
+    parser.add_argument("--max-frames", type=int, default=None,
+                        help="Stop after processing this many frames")
+
+    # Geotagging & Dedup overrides
+    parser.add_argument("--dedup", "--dedup-radius", dest="dedup", type=float,
+                        default=geo.get("dedup_radius_m", 12.0),
+                        help="Survivor deduplication cluster radius in meters")
+    parser.add_argument("--min-det", type=int, default=geo.get("min_detections_to_confirm", 3),
+                        help="Consecutive detections needed to confirm survivor")
+
+    # Output options
+    parser.add_argument("--headless", action="store_true", default=out.get("headless", True),
+                        help="Run without GUI display window")
+    parser.add_argument("--gui", dest="headless", action="store_false",
+                        help="Show live OpenCV visual display window")
+    parser.add_argument("--record", action="store_true", default=out.get("record_video", True),
+                        help="Record annotated mission video")
+    parser.add_argument("--no-record", dest="record", action="store_false",
+                        help="Disable mission video recording")
+    parser.add_argument("--out-video", default=out.get("video_filename") or None,
+                        help="Output video filename (default: <timestamp>.mp4)")
+    parser.add_argument("--standby", action="store_true", default=False,
+                        help="Start with camera & ONNX model warm, waiting for UDP/GCS start command")
+    parser.add_argument("--ctrl-port", type=int, default=14560,
+                        help="Localhost UDP port for remote start/stop commands (default: 14560)")
+
+    return parser
+
+
+def main():
+    # 1. First parse --config if specified
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--config", default="config/scout_config.yaml")
+    pre_args, _ = pre_parser.parse_known_args()
+
+    # 2. Load YAML configuration
+    cfg = load_yaml_config(pre_args.config)
+
+    # 3. Parse all CLI flags (defaults populated from YAML)
+    parser = build_arg_parser(cfg)
+    args = parser.parse_args()
+
+    # 4. Merge CLI overrides into cfg dict
+    cfg.setdefault("connection", {})["port"] = args.port
+    cfg.setdefault("connection", {})["baudrate"] = args.baud
+
+    src = int(args.source) if args.source.isdigit() else args.source
+    cfg.setdefault("camera", {})["source"] = src
+    cfg.setdefault("camera", {})["mount_pitch_deg"] = args.tilt
+    cfg.setdefault("camera", {})["hfov_deg"] = args.hfov
+    cfg.setdefault("camera", {})["shutter_us"] = args.shutter
+    cfg.setdefault("camera", {})["analogue_gain"] = args.gain
+    cfg.setdefault("camera", {})["invert_vertical"] = args.invert_vertical
+    if args.calibration is not None:
+        cfg.setdefault("camera", {})["calibration_file"] = args.calibration
+    if args.resolution is not None:
+        presets = {"720": (1280, 720), "1080": (1920, 1080)}
+        res = str(args.resolution).strip().lower()
+        if res in presets:
+            rw, rh = presets[res]
+        elif "x" in res:
+            w_s, h_s = res.split("x", 1)
+            rw, rh = int(w_s), int(h_s)
+        else:
+            raise ValueError(f"Invalid --resolution '{args.resolution}'. Use 720, 1080, or WIDTHxHEIGHT.")
+        cfg.setdefault("camera", {})["width"] = rw
+        cfg.setdefault("camera", {})["height"] = rh
+
+    cfg.setdefault("flight", {})["default_altitude_agl_m"] = args.alt
+    cfg.setdefault("flight", {})["default_speed_mps"] = args.speed
+
+    cfg.setdefault("detection", {})["backend"] = args.backend
+    cfg.setdefault("detection", {})["model_path"] = args.model
+    cfg.setdefault("detection", {})["imgsz"] = args.imgsz
+    cfg.setdefault("detection", {})["target_fps"] = args.fps
+    cfg.setdefault("detection", {})["cpu_threads"] = args.threads
+    cfg.setdefault("detection", {})["confidence_threshold"] = args.conf
+    if args.max_frames is not None:
+        cfg["max_frames"] = args.max_frames
+
+    cfg.setdefault("geotagging", {})["dedup_radius_m"] = args.dedup
+    cfg.setdefault("geotagging", {})["min_detections_to_confirm"] = args.min_det
+
+    cfg.setdefault("output", {})["headless"] = args.headless
+    cfg.setdefault("output", {})["record_video"] = args.record
+    if args.out_video:
+        cfg.setdefault("output", {})["video_filename"] = args.out_video
+    cfg["standby"] = args.standby
+    cfg["ctrl_port"] = args.ctrl_port
+
+    # 5. Run pipeline
+    pipeline = PiScoutPipeline(cfg)
+    pipeline.run()
+
+
+if __name__ == "__main__":
+    main()

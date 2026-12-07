@@ -1,0 +1,32 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Operating System files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Output directories & dynamic test recordings
+output/*.mp4
+output/*.jpg
+output/*.png
+output/*.tmp
+tools/output/
+
+# Heavy video datasets (large files shouldn't bloat git)
+data/*.mp4
+data/*.webm
+
+# IDE configurations
+.vscode/
+.idea/
