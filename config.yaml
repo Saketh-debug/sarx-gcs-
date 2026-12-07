@@ -3,6 +3,11 @@ connection:
   baudrate: 115200
   fallback_if_unconnected: true
   stale_timeout_s: 2.0
+  stream_rates_hz:
+    attitude: 20
+    global_position_int: 10
+    gps_raw_int: 5
+    distance_sensor: 10
   scan_ports:
     - /dev/ttyACM0
     - /dev/ttyACM1
@@ -30,7 +35,7 @@ detection:
   model_path: models/yolo11n_ncnn_model
   confidence_threshold: 0.25
   nms_threshold: 0.45
-  target_fps: 3.0
+  target_fps: 5.0
   imgsz: 1280
 
 geotagging:
@@ -44,4 +49,4 @@ geotagging:
 output:
   root_dir: output
   headless: true
-  record_video: false
+  record_video: true

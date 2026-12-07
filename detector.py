@@ -37,18 +37,9 @@ class HumanDetector:
             raise ValueError("detection.imgsz must be a positive multiple of 32")
 
         self.model = YOLO(str(model_path), task="detect")
-        self._last_inference_started: float | None = None
 
     def detect(self, frame: Any) -> tuple[list[Detection], float]:
-        interval = 1.0 / self.target_fps
-        now = time.monotonic()
-        if self._last_inference_started is not None:
-            delay = interval - (now - self._last_inference_started)
-            if delay > 0:
-                time.sleep(delay)
-
         started = time.monotonic()
-        self._last_inference_started = started
         results = self.model.predict(
             source=frame,
             imgsz=self.imgsz,

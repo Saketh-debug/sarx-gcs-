@@ -1,6 +1,7 @@
 import csv
 import json
 import math
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,12 +39,15 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 
 class SurvivorLogger:
-    def __init__(self, run_dir: Path) -> None:
+    def __init__(self, run_dir: Path, update_interval_s: float = 0.0) -> None:
         run_dir.mkdir(parents=True, exist_ok=True)
         self.json_path = run_dir / "survivors.json"
         self.csv_path = run_dir / "survivors.csv"
         self.records: list[dict[str, Any]] = []
-        self._write_json()
+        self._update_interval_s = max(0.0, float(update_interval_s))
+        self._last_write = 0.0
+        self._dirty = False
+        self._flush_files()
         with self.csv_path.open("w", newline="", encoding="utf-8") as file:
             csv.DictWriter(file, fieldnames=CSV_FIELDS).writeheader()
 
@@ -63,14 +67,27 @@ class SurvivorLogger:
                 writer.writerow({field: record[field] for field in CSV_FIELDS})
             file.flush()
 
+    def _flush_files(self) -> None:
+        self._write_json()
+        self._write_csv()
+        self._last_write = time.monotonic()
+        self._dirty = False
+
     def log(self, record: dict[str, Any]) -> None:
         self.records.append(record)
-        self._write_json()
-        self._write_csv()
+        self._flush_files()
 
     def update(self) -> None:
-        self._write_json()
-        self._write_csv()
+        self._dirty = True
+        if (
+            self._update_interval_s <= 0.0
+            or time.monotonic() - self._last_write >= self._update_interval_s
+        ):
+            self._flush_files()
+
+    def close(self) -> None:
+        if self._dirty:
+            self._flush_files()
 
 
 class SurvivorTracker:
@@ -92,15 +109,13 @@ class SurvivorTracker:
         frame_id: int,
         frame_timestamp: str | None = None,
     ) -> dict[str, Any] | None:
-        cluster = next(
-            (
-                item
-                for item in self._clusters
-                if haversine_m(item["lat"], item["lon"], geotag.lat, geotag.lon)
-                <= self.dedup_radius_m
-            ),
-            None,
-        )
+        cluster: dict[str, Any] | None = None
+        best_distance = self.dedup_radius_m
+        for item in self._clusters:
+            distance = haversine_m(item["lat"], item["lon"], geotag.lat, geotag.lon)
+            if distance <= best_distance:
+                best_distance = distance
+                cluster = item
         if cluster is None:
             cluster = {
                 "survivor_id": f"SURVIVOR_{len(self._clusters) + 1:03d}",
@@ -137,28 +152,36 @@ class SurvivorTracker:
                 "gps_timestamp_utc": telemetry.gps_timestamp,
                 "drone_lat_deg": telemetry.lat,
                 "drone_lon_deg": telemetry.lon,
+                "altitude_agl_m": telemetry.agl_m,
+                "altitude_source": telemetry.altitude_source,
+                "roll_rad": telemetry.roll,
+                "roll_deg": math.degrees(telemetry.roll),
+                "pitch_rad": telemetry.pitch,
+                "pitch_deg": math.degrees(telemetry.pitch),
+                "yaw_rad": telemetry.yaw,
+                "yaw_deg": math.degrees(telemetry.yaw),
                 "predicted_human_lat_deg": geotag.lat,
                 "predicted_human_lon_deg": geotag.lon,
                 "grazing_angle_deg": geotag.grazing_angle_deg,
                 "ground_range_m": geotag.ground_range_m,
                 "confidence": detection.confidence,
+                "using_defaults": telemetry.using_defaults,
             }
         )
-        recent = cluster["detections"][-3:]
-        weights = [math.sin(math.radians(item["grazing_angle_deg"])) ** 2 for item in recent]
-        total_weight = sum(weights)
-        if total_weight > 0:
+        weight = math.sin(math.radians(geotag.grazing_angle_deg)) ** 2
+        if weight > 0:
+            cluster["weight_sum"] += weight
+            cluster["weighted_lat_sum"] += weight * geotag.lat
+            cluster["weighted_lon_sum"] += weight * geotag.lon
+            cluster["lat"] = cluster["weighted_lat_sum"] / cluster["weight_sum"]
+            cluster["lon"] = cluster["weighted_lon_sum"] / cluster["weight_sum"]
+        else:
             cluster["lat"] = (
-                sum(w * item["predicted_human_lat_deg"] for w, item in zip(weights, recent))
-                / total_weight
+                sum(item["predicted_human_lat_deg"] for item in cluster["detections"]) / count
             )
             cluster["lon"] = (
-                sum(w * item["predicted_human_lon_deg"] for w, item in zip(weights, recent))
-                / total_weight
+                sum(item["predicted_human_lon_deg"] for item in cluster["detections"]) / count
             )
-        else:
-            cluster["lat"] = sum(item["predicted_human_lat_deg"] for item in recent) / len(recent)
-            cluster["lon"] = sum(item["predicted_human_lon_deg"] for item in recent) / len(recent)
         cluster["using_defaults"] = (
             cluster["using_defaults"] or telemetry.using_defaults
         )

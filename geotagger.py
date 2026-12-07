@@ -77,24 +77,50 @@ class Geotagger:
             if float(self.config[key]) <= 0:
                 raise ValueError(f"geotagging.{key} must be positive")
 
+        self._max_bank_deg = float(self.config["max_bank_deg"])
+        self._max_pitch_deg = float(self.config["max_pitch_deg"])
+        self._min_grazing_angle_deg = float(self.config["min_grazing_angle_deg"])
+        self._max_usable_range_m = float(self.config["max_usable_range_m"])
+        self._nadir_mount = float(self.camera["mount_pitch_deg"]) <= -75.0
+
+        self._tan_half_hfov: float | None = None
+        if self.camera_matrix is None or self.distortion is None:
+            hfov = math.radians(float(self.camera["hfov_deg"]))
+            if not 0 < hfov < math.pi:
+                raise ValueError("camera.hfov_deg must be between 0 and 180 degrees")
+            self._tan_half_hfov = math.tan(hfov / 2.0)
+
+        # Precompute optical camera (right, down, forward) -> mounted body FRD rotation.
+        camera_to_body = np.array(
+            [[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=float
+        )
+        mount_roll = math.radians(float(self.camera["mount_roll_deg"]))
+        mount_pitch = math.radians(float(self.camera["mount_pitch_deg"]))
+        mount_yaw = math.radians(float(self.camera["mount_yaw_deg"]))
+        self._mount_to_body = (
+            _rotation_z(mount_yaw)
+            @ _rotation_y(mount_pitch)
+            @ _rotation_x(mount_roll)
+            @ camera_to_body
+        )
+
     def project(
         self,
         detection: Detection,
         frame_shape: tuple[int, ...],
         telemetry: TelemetrySnapshot,
     ) -> GeoTag | None:
-        if math.degrees(abs(telemetry.roll)) > float(self.config["max_bank_deg"]):
+        if math.degrees(abs(telemetry.roll)) > self._max_bank_deg:
             return None
-        if math.degrees(abs(telemetry.pitch)) > float(self.config["max_pitch_deg"]):
+        if math.degrees(abs(telemetry.pitch)) > self._max_pitch_deg:
             return None
         if telemetry.agl_m <= 0:
             return None
 
         height, width = frame_shape[:2]
-        if float(self.camera["mount_pitch_deg"]) <= -75.0:
-            pixel_x, pixel_y = detection.center
-        else:
-            pixel_x, pixel_y = detection.bottom_center
+        pixel_x, pixel_y = (
+            detection.center if self._nadir_mount else detection.bottom_center
+        )
 
         if self.camera_matrix is not None and self.distortion is not None:
             pixel = np.array([[[pixel_x, pixel_y]]], dtype=np.float64)
@@ -103,10 +129,8 @@ class Geotagger:
             )[0, 0]
             ray_camera = np.array([normalized[0], normalized[1], 1.0])
         else:
-            hfov = math.radians(float(self.camera["hfov_deg"]))
-            if not 0 < hfov < math.pi:
-                raise ValueError("camera.hfov_deg must be between 0 and 180 degrees")
-            focal_pixels = width / (2.0 * math.tan(hfov / 2.0))
+            assert self._tan_half_hfov is not None
+            focal_pixels = width / (2.0 * self._tan_half_hfov)
             ray_camera = np.array(
                 [
                     (pixel_x - width / 2.0) / focal_pixels,
@@ -117,20 +141,7 @@ class Geotagger:
             )
         ray_camera /= np.linalg.norm(ray_camera)
 
-        # Optical camera axes (right, down, forward) to aircraft FRD (forward, right, down).
-        camera_to_body = np.array(
-            [[0, 0, 1], [1, 0, 0], [0, 1, 0]], dtype=float
-        )
-        mount_roll = math.radians(float(self.camera["mount_roll_deg"]))
-        mount_pitch = math.radians(float(self.camera["mount_pitch_deg"]))
-        mount_yaw = math.radians(float(self.camera["mount_yaw_deg"]))
-        body_ray = (
-            _rotation_z(mount_yaw)
-            @ _rotation_y(mount_pitch)
-            @ _rotation_x(mount_roll)
-            @ camera_to_body
-            @ ray_camera
-        )
+        body_ray = self._mount_to_body @ ray_camera
 
         world_ray = (
             _rotation_z(telemetry.yaw)
@@ -141,11 +152,11 @@ class Geotagger:
         north, east, down = (float(value) for value in world_ray)
         horizontal_component = math.hypot(north, east)
         grazing_angle = math.degrees(math.atan2(down, horizontal_component))
-        if down <= 0 or grazing_angle < float(self.config["min_grazing_angle_deg"]):
+        if down <= 0 or grazing_angle < self._min_grazing_angle_deg:
             return None
 
         ground_range = telemetry.agl_m * horizontal_component / down
-        if ground_range > float(self.config["max_usable_range_m"]):
+        if ground_range > self._max_usable_range_m:
             return None
 
         lat_rad = math.radians(telemetry.lat)

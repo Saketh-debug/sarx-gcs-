@@ -1,4 +1,5 @@
 import importlib.util
+import threading
 import warnings
 from pathlib import Path
 from typing import Any
@@ -7,18 +8,66 @@ import cv2
 import numpy as np
 
 
+
+
 class FrameSource:
-    def __init__(self, capture: Any, picamera: bool = False) -> None:
+    def __init__(
+        self, capture: Any, picamera: bool = False, latest_only: bool = False
+    ) -> None:
         self.capture = capture
         self.picamera = picamera
+        self._latest_only = latest_only
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._latest_frame: np.ndarray | None = None
+        self._has_frame = threading.Event()
+        self._closed = False
+        self._thread: threading.Thread | None = None
+        if self._latest_only:
+            self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+            self._thread.start()
 
-    def read(self) -> tuple[bool, np.ndarray | None]:
+    def _read_raw(self) -> tuple[bool, np.ndarray | None]:
         if self.picamera:
-            return True, self.capture.capture_array()
+            try:
+                frame = self.capture.capture_array()
+            except Exception:
+                return False, None
+            return (frame is not None), frame
         ok, frame = self.capture.read()
         return ok, frame if ok else None
 
+    def _reader_loop(self) -> None:
+        while not self._stop_event.is_set():
+            ok, frame = self._read_raw()
+            if not ok or frame is None:
+                self._stop_event.set()
+                self._has_frame.set()
+                return
+            with self._lock:
+                self._latest_frame = frame
+            self._has_frame.set()
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        if not self._latest_only:
+            return self._read_raw()
+        self._has_frame.wait(timeout=2.0)
+        with self._lock:
+            frame = self._latest_frame
+            self._latest_frame = None
+        if frame is None:
+            return False, None
+        self._has_frame.clear()
+        return True, frame
+
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._stop_event.set()
+        self._has_frame.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
         if self.picamera:
             self.capture.stop()
             self.capture.close()
@@ -72,7 +121,7 @@ def open_frame_source(
             )
         )
         camera.start()
-        return FrameSource(camera, picamera=True)
+        return FrameSource(camera, picamera=True, latest_only=True)
 
     if backend == "picamera2":
         raise RuntimeError("camera.backend is picamera2, but Picamera2 is unavailable")
@@ -94,4 +143,4 @@ def open_frame_source(
                 f"{actual[0]}x{actual[1]}. Check camera mode support.",
                 stacklevel=2,
             )
-    return FrameSource(capture)
+    return FrameSource(capture, latest_only=camera_index)

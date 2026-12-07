@@ -12,7 +12,7 @@ import yaml
 from camera import FrameSource, open_frame_source
 from detector import Detection, HumanDetector
 from geotagger import Geotagger
-from telemetry import Telemetry, TelemetrySnapshot
+from telemetry import Telemetry, TelemetryParameterLogger, TelemetrySnapshot
 from tracker import SurvivorLogger, SurvivorTracker
 
 
@@ -80,7 +80,12 @@ def create_run_directory(output_config: dict[str, Any]) -> Path:
     root = Path(output_config["root_dir"])
     if not root.is_absolute():
         root = ROOT / root
-    run_dir = root / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    base_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    run_dir = root / base_name
+    suffix = 1
+    while run_dir.exists():
+        run_dir = root / f"{base_name}_{suffix}"
+        suffix += 1
     run_dir.mkdir(parents=True, exist_ok=False)
     return run_dir
 
@@ -155,7 +160,8 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> Path:
     _apply_cli_overrides(config, args)
     output_config = config["output"]
     run_dir = create_run_directory(output_config)
-    logger = SurvivorLogger(run_dir)
+    logger = SurvivorLogger(run_dir, update_interval_s=2.0)
+    param_logger = TelemetryParameterLogger(run_dir, flush_interval=10)
     tracker = SurvivorTracker(
         dedup_radius_m=float(config["geotagging"]["dedup_radius_m"]),
         min_detections_to_confirm=int(
@@ -177,8 +183,10 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> Path:
         source = open_frame_source(config["camera"], args.source)
         frame_id = 0
         started = time.monotonic()
+        frame_interval = 1.0 / float(config["detection"]["target_fps"])
         try:
             while args.max_frames is None or frame_id < args.max_frames:
+                loop_started = time.monotonic()
                 ok, frame = source.read()
                 if not ok or frame is None:
                     break
@@ -186,6 +194,7 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> Path:
                 frame_id += 1
                 frame_timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
                 snapshot = telemetry.update()
+                param_logger.log(snapshot, frame_id, frame_timestamp)
                 detections, inference_ms = detector.detect(frame)
                 confirmed_indices: set[int] = set()
                 for index, detection in enumerate(detections):
@@ -206,29 +215,34 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> Path:
                     f"telemetry={'DEFAULT' if snapshot.using_defaults else 'LIVE'}"
                 )
 
-                annotated = _annotate(
-                    frame, detections, snapshot, confirmed_indices
-                )
-                if output_config["record_video"]:
-                    if writer is None:
-                        height, width = frame.shape[:2]
-                        video_path = run_dir / "sar_detection.mp4"
-                        writer = cv2.VideoWriter(
-                            str(video_path),
-                            cv2.VideoWriter_fourcc(*"mp4v"),
-                            float(config["detection"]["target_fps"]),
-                            (width, height),
-                        )
-                        if not writer.isOpened():
-                            raise RuntimeError(
-                                f"Could not create output video: {video_path}"
+                if output_config["record_video"] or not headless:
+                    annotated = _annotate(
+                        frame, detections, snapshot, confirmed_indices
+                    )
+                    if output_config["record_video"]:
+                        if writer is None:
+                            height, width = frame.shape[:2]
+                            video_path = run_dir / "sar_detection.mp4"
+                            writer = cv2.VideoWriter(
+                                str(video_path),
+                                cv2.VideoWriter_fourcc(*"mp4v"),
+                                float(config["detection"]["target_fps"]),
+                                (width, height),
                             )
-                    writer.write(annotated)
+                            if not writer.isOpened():
+                                raise RuntimeError(
+                                    f"Could not create output video: {video_path}"
+                                )
+                        writer.write(annotated)
 
-                if not headless:
-                    cv2.imshow("NIDAR SAR human detection", annotated)
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
-                        break
+                    if not headless:
+                        cv2.imshow("NIDAR SAR human detection", annotated)
+                        if cv2.waitKey(1) & 0xFF == ord("q"):
+                            break
+
+                elapsed = time.monotonic() - loop_started
+                if elapsed < frame_interval:
+                    time.sleep(frame_interval - elapsed)
         finally:
             if source is not None:
                 source.close()
@@ -237,6 +251,8 @@ def run(config: dict[str, Any], args: argparse.Namespace) -> Path:
             if not headless:
                 cv2.destroyAllWindows()
     finally:
+        logger.close()
+        param_logger.close()
         telemetry.close()
 
     if frame_id == 0:
