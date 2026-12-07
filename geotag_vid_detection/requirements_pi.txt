@@ -1,8 +1,12 @@
 # Raspberry Pi Embedded Production Dependencies for NIDAR Scout
 # Supports NCNN primary inference (ultralytics + ncnn) and ONNX Runtime fallback.
 
+--extra-index-url https://download.pytorch.org/whl/cpu
+
 numpy>=1.24.0,<2.2.0
 opencv-python-headless>=4.8.0
+torch
+torchvision
 onnxruntime>=1.16.0
 ultralytics>=8.3.0
 ncnn>=1.0.20240820
