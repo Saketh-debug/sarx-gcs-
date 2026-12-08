@@ -16,12 +16,19 @@ Optimized companion computer runner for Raspberry Pi 4 / Pi 5:
 
 import os
 import sys
+
+# Limit OpenMP/BLAS thread contention on Raspberry Pi before importing cv2/numpy/ncnn/onnxruntime
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 import time
 import json
 import csv
 import signal
 import socket
 import threading
+import traceback
 import argparse
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
@@ -93,8 +100,8 @@ class PiScoutPipeline:
         cam = cfg.get("camera", {})
         self.camera_source = cam.get("source", 0)
         self.camera_backend = str(cam.get("backend", "auto")).lower()
-        self.camera_width = int(cam.get("width", 1640))
-        self.camera_height = int(cam.get("height", 1232))
+        self.camera_width = int(cam.get("width", 1280))
+        self.camera_height = int(cam.get("height", 720))
         self.camera_tilt_deg = float(cam.get("mount_pitch_deg", -30.0))
         self.camera_roll_deg = float(cam.get("mount_roll_deg", 0.0))
         self.camera_yaw_deg = float(cam.get("mount_yaw_deg", 0.0))
@@ -114,7 +121,7 @@ class PiScoutPipeline:
         self.confidence_thresh = float(det.get("confidence_threshold", 0.25))
         self.nms_thresh = float(det.get("nms_threshold", 0.45))
         self.num_threads = int(det.get("cpu_threads", 4))
-        self.target_fps = float(det.get("target_fps", 10.0))
+        self.target_fps = float(det.get("target_fps", 5.5))
 
         # Geotagging settings
         geo = cfg.get("geotagging", {})
@@ -139,8 +146,8 @@ class PiScoutPipeline:
             self.headless = True
         self.save_video = bool(out.get("record_video", True))
         self.video_filename_cfg = out.get("video_filename") or ""
-        self.video_codec = str(out.get("video_codec", "MJPG")).strip() or "MJPG"
-        ext = str(out.get("video_extension", ".mkv")).strip() or ".mkv"
+        self.video_codec = str(out.get("video_codec", "mp4v")).strip() or "mp4v"
+        ext = str(out.get("video_extension", ".mp4")).strip() or ".mp4"
         self.video_extension = ext if ext.startswith(".") else f".{ext}"
         self.live_json_filename_cfg = out.get("live_json_filename") or ""
         self.live_csv_filename_cfg = out.get("live_csv_filename") or ""
@@ -185,22 +192,24 @@ class PiScoutPipeline:
             )
 
         if backend == "ncnn":
-            print(f"[3/5] Loading NCNN Person Detector: {self.model_path} (imgsz: {self.imgsz})...")
+            print(f"[3/5] Loading NCNN Person Detector: {self.model_path} (imgsz: {self.imgsz}, threads: {self.num_threads})...")
             return NcnnPersonDetector(
                 model_path=self.model_path,
                 confidence_threshold=self.confidence_thresh,
                 nms_threshold=self.nms_thresh,
                 imgsz=self.imgsz,
+                num_threads=self.num_threads,
             )
 
         # Auto: prefer NCNN, fall back to ONNX Runtime
         try:
-            print(f"[3/5] Loading NCNN Person Detector: {self.model_path} (imgsz: {self.imgsz})...")
+            print(f"[3/5] Loading NCNN Person Detector: {self.model_path} (imgsz: {self.imgsz}, threads: {self.num_threads})...")
             return NcnnPersonDetector(
                 model_path=self.model_path,
                 confidence_threshold=self.confidence_thresh,
                 nms_threshold=self.nms_thresh,
                 imgsz=self.imgsz,
+                num_threads=self.num_threads,
             )
         except (FileNotFoundError, ImportError, OSError) as exc:
             print(f"[WARN] NCNN detector unavailable ({exc}); falling back to ONNX: {self.fallback_onnx_path}")
@@ -351,27 +360,15 @@ class PiScoutPipeline:
             self.detecting = True
 
     def _open_video_writer(self) -> Optional[cv2.VideoWriter]:
-        """Opens crash-safe VideoWriter (MJPG .mkv with .avi and mp4v fallbacks)."""
+        """Opens standard MP4 VideoWriter."""
         fps = min(15.0, self.target_fps)
         size = (self._frame_width, self._frame_height)
-        candidates = [(self.video_out_path, self.video_codec)]
-        stem = os.path.splitext(self.video_out_path)[0]
-        if not self.video_out_path.lower().endswith(".avi"):
-            candidates.append((f"{stem}.avi", "MJPG"))
-        if not self.video_out_path.lower().endswith(".mp4"):
-            candidates.append((f"{stem}.mp4", "mp4v"))
-
-        for path, codec in candidates:
-            fourcc = cv2.VideoWriter_fourcc(*codec[:4])
-            writer = cv2.VideoWriter(path, fourcc, fps, size)
-            if writer.isOpened():
-                if path != self.video_out_path:
-                    print(f"[WARN] VideoWriter could not open {self.video_out_path}; using {path} ({codec})")
-                    self.video_out_path = path
-                return writer
-            writer.release()
-
-        print(f"[WARN] Could not open any VideoWriter for {self.video_out_path}; video recording disabled.")
+        fourcc = cv2.VideoWriter_fourcc(*self.video_codec[:4])
+        writer = cv2.VideoWriter(self.video_out_path, fourcc, fps, size)
+        if writer.isOpened():
+            return writer
+        writer.release()
+        print(f"[WARN] Could not open VideoWriter for {self.video_out_path}; video recording disabled.")
         return None
 
     def _stop_session(self) -> None:
@@ -490,96 +487,102 @@ class PiScoutPipeline:
                     continue
 
                 frame_count += 1
-                timestamp = f_time - t_start
-                frame_timestamp_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+                try:
+                    timestamp = f_time - t_start
+                    frame_timestamp_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
-                # 2. Fetch Pixhawk Telemetry synced to frame capture timestamp
-                telem = self.mavlink.get_telemetry_at(f_time)
-                if telem is None:
-                    telem = Telemetry(
-                        timestamp=timestamp,
-                        latitude=self.origin_lat,
-                        longitude=self.origin_lon,
-                        altitude_agl=self.default_alt_agl,
-                        yaw_deg=0.0,
-                        pitch_deg=0.0,
-                        roll_deg=0.0,
-                        ground_speed=self.default_speed,
-                        using_defaults=True,
-                        altitude_source="default",
+                    # 2. Fetch Pixhawk Telemetry synced to frame capture timestamp
+                    telem = self.mavlink.get_telemetry_at(f_time)
+                    if telem is None:
+                        telem = Telemetry(
+                            timestamp=timestamp,
+                            latitude=self.origin_lat,
+                            longitude=self.origin_lon,
+                            altitude_agl=self.default_alt_agl,
+                            yaw_deg=0.0,
+                            pitch_deg=0.0,
+                            roll_deg=0.0,
+                            ground_speed=self.default_speed,
+                            using_defaults=True,
+                            altitude_source="default",
+                        )
+
+                    if self.param_logger is not None:
+                        self.param_logger.log(telem, frame_count, frame_timestamp_utc)
+
+                    # 3. Detect Persons
+                    detections = self.detector.detect(frame, frame_idx=frame_count, timestamp=timestamp)
+
+                    # 4. Multi-Object Tracking across consecutive frames
+                    active_tracks = self.tracker.update(detections, frame_count)
+
+                    # 5. Ray-Casting & Spatial Deduplication (skip during steep banked turns)
+                    confirmed_in_frame = []
+                    attitude_stable = (
+                        abs(telem.roll_deg) <= self.max_bank_deg
+                        and abs(telem.pitch_deg) <= self.max_pitch_deg
                     )
-
-                if self.param_logger is not None:
-                    self.param_logger.log(telem, frame_count, frame_timestamp_utc)
-
-                # 3. Detect Persons
-                detections = self.detector.detect(frame, frame_idx=frame_count, timestamp=timestamp)
-
-                # 4. Multi-Object Tracking across consecutive frames
-                active_tracks = self.tracker.update(detections, frame_count)
-
-                # 5. Ray-Casting & Spatial Deduplication (skip during steep banked turns)
-                confirmed_in_frame = []
-                attitude_stable = (
-                    abs(telem.roll_deg) <= self.max_bank_deg
-                    and abs(telem.pitch_deg) <= self.max_pitch_deg
-                )
-                if attitude_stable:
-                    for track in active_tracks:
-                        geotag = self.engine.pixel_to_geotag(
-                            track.smooth_u,
-                            track.smooth_v,
-                            telem,
-                            custom_mount_pitch_deg=self.camera_tilt_deg,
-                        )
-                        if geotag:
-                            det_conf = track.history[-1].bbox.confidence if track.history else geotag.confidence
-                            survivor = self.survivor_table.process_geotag(
-                                geotag,
-                                timestamp,
-                                track.track_id,
-                                track.total_frames,
-                                frame_idx=frame_count,
-                                telemetry=telem,
-                                image_timestamp_utc=frame_timestamp_utc,
-                                detection_confidence=det_conf,
+                    if attitude_stable:
+                        for track in active_tracks:
+                            geotag = self.engine.pixel_to_geotag(
+                                track.smooth_u,
+                                track.smooth_v,
+                                telem,
+                                custom_mount_pitch_deg=self.camera_tilt_deg,
                             )
-                            confirmed_in_frame.append((track, geotag, survivor))
+                            if geotag:
+                                det_conf = track.history[-1].bbox.confidence if track.history else geotag.confidence
+                                survivor = self.survivor_table.process_geotag(
+                                    geotag,
+                                    timestamp,
+                                    track.track_id,
+                                    track.total_frames,
+                                    frame_idx=frame_count,
+                                    telemetry=telem,
+                                    image_timestamp_utc=frame_timestamp_utc,
+                                    detection_confidence=det_conf,
+                                )
+                                confirmed_in_frame.append((track, geotag, survivor))
 
-                # 6. Check for newly confirmed survivors and broadcast (throttled updates)
-                confirmed_survivors = self.survivor_table.get_confirmed_survivors()
-                if len(confirmed_survivors) > last_survivor_count:
-                    new_count = len(confirmed_survivors) - last_survivor_count
-                    for c in confirmed_survivors[-new_count:]:
-                        print(
-                            f"\033[92m[SURVIVOR CONFIRMED] ID: #{c.survivor_id:02d} | "
-                            f"GPS: ({c.latitude:.7f}, {c.longitude:.7f}) | "
-                            f"Conf: {c.confidence:.2f} | Detections: {c.detection_count} | "
-                            f"Defaults: {c.using_defaults}\033[0m"
-                        )
-                    last_survivor_count = len(confirmed_survivors)
-                    self._export_live_survivors(confirmed_survivors)
-                    self._last_export_time = time.monotonic()
-                elif confirmed_survivors and (time.monotonic() - self._last_export_time) >= self.update_interval_s:
-                    self._export_live_survivors(confirmed_survivors)
-                    self._last_export_time = time.monotonic()
+                    # 6. Check for newly confirmed survivors and broadcast (throttled updates)
+                    confirmed_survivors = self.survivor_table.get_confirmed_survivors()
+                    if len(confirmed_survivors) > last_survivor_count:
+                        new_count = len(confirmed_survivors) - last_survivor_count
+                        for c in confirmed_survivors[-new_count:]:
+                            print(
+                                f"\033[92m[SURVIVOR CONFIRMED] ID: #{c.survivor_id:02d} | "
+                                f"GPS: ({c.latitude:.7f}, {c.longitude:.7f}) | "
+                                f"Conf: {c.confidence:.2f} | Detections: {c.detection_count} | "
+                                f"Defaults: {c.using_defaults}\033[0m"
+                            )
+                        last_survivor_count = len(confirmed_survivors)
+                        self._export_live_survivors(confirmed_survivors)
+                        self._last_export_time = time.monotonic()
+                    elif confirmed_survivors and (time.monotonic() - self._last_export_time) >= self.update_interval_s:
+                        self._export_live_survivors(confirmed_survivors)
+                        self._last_export_time = time.monotonic()
 
-                # 7. Render Visualization / Video Recording
-                with self._ctrl_lock:
-                    if self.detecting and (self.save_video or not self.headless):
-                        self._annotate_frame(frame, detections, confirmed_in_frame, telem, timestamp, len(confirmed_survivors))
+                    # 7. Render Visualization / Video Recording
+                    with self._ctrl_lock:
+                        if self.detecting and (self.save_video or not self.headless):
+                            self._annotate_frame(frame, detections, confirmed_in_frame, telem, timestamp, len(confirmed_survivors))
 
-                        if self.video_writer:
-                            self.video_writer.write(frame)
+                            if self.video_writer:
+                                self.video_writer.write(frame)
 
-                        if not self.headless:
-                            try:
-                                cv2.imshow("NIDAR Pi Scout Live", frame)
-                                if cv2.waitKey(1) & 0xFF == ord('q'):
-                                    break
-                            except cv2.error as exc:
-                                print(f"[WARN] OpenCV GUI unavailable ({exc}); switching to headless mode.")
-                                self.headless = True
+                            if not self.headless:
+                                try:
+                                    cv2.imshow("NIDAR Pi Scout Live", frame)
+                                    if cv2.waitKey(1) & 0xFF == ord('q'):
+                                        break
+                                except cv2.error as exc:
+                                    print(f"[WARN] OpenCV GUI unavailable ({exc}); switching to headless mode.")
+                                    self.headless = True
+                except Exception as exc:
+                    print(f"[ERROR] Frame {frame_count} failed ({type(exc).__name__}: {exc})", flush=True)
+                    traceback.print_exc()
+                    time.sleep(0.05)
+                    continue
 
                 # 8. Adaptive CPU Throttling (Preserve Pi Thermals on live camera)
                 if not self.camera.is_video_file:
@@ -772,7 +775,7 @@ def build_arg_parser(defaults: Dict[str, Any]) -> argparse.ArgumentParser:
                         help="Path to NCNN model directory or ONNX model")
     parser.add_argument("--imgsz", type=int, default=det.get("imgsz", 640),
                         help="Square inference input size for NCNN (multiple of 32)")
-    parser.add_argument("--fps", type=float, default=det.get("target_fps", 10.0),
+    parser.add_argument("--fps", type=float, default=det.get("target_fps", 5.5),
                         help="Target inference processing FPS to protect Pi thermals")
     parser.add_argument("--threads", type=int, default=det.get("cpu_threads", 4),
                         help="CPU threads for ONNX runtime (default: 4)")

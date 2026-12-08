@@ -1,26 +1,34 @@
-"""Per-frame telemetry parameter audit logger (JSONL during flight -> JSON on close)."""
+"""Per-frame telemetry parameter audit logger (writes JSON arrays directly)."""
 
 import json
 import math
 from pathlib import Path
+from typing import Any, Dict, List
 
 from ..core.types import Telemetry
 
 
 class TelemetryParameterLogger:
-    """Appends one JSONL line per telemetry parameter per frame, writing JSON arrays on close."""
+    """Buffers per-frame telemetry parameters and writes .json arrays periodically and on close."""
 
     def __init__(self, run_dir: str | Path, flush_interval: int = 10) -> None:
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self._names = ("altitude", "yaw", "roll", "pitch", "gps")
-        self._files = {
-            name: (self.run_dir / f"{name}.jsonl").open("a", encoding="utf-8")
-            for name in self._names
-        }
+        self._records: Dict[str, List[Dict[str, Any]]] = {name: [] for name in self._names}
         self._flush_interval = max(1, int(flush_interval))
         self._write_count = 0
         self._closed = False
+
+    def _flush(self) -> None:
+        for name, records in self._records.items():
+            json_path = self.run_dir / f"{name}.json"
+            tmp = json_path.with_suffix(".json.tmp")
+            tmp.write_text(
+                json.dumps(records, indent=2, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            tmp.replace(json_path)
 
     def log(
         self,
@@ -74,30 +82,14 @@ class TelemetryParameterLogger:
                 "using_defaults": snapshot.using_defaults,
             },
         }
-        self._write_count += 1
-        should_flush = self._write_count % self._flush_interval == 0
         for name, row in rows.items():
-            handle = self._files[name]
-            handle.write(json.dumps(row, allow_nan=False) + "\n")
-            if should_flush:
-                handle.flush()
+            self._records[name].append(row)
+        self._write_count += 1
+        if self._write_count % self._flush_interval == 0:
+            self._flush()
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        for name, handle in self._files.items():
-            handle.close()
-            jsonl_path = self.run_dir / f"{name}.jsonl"
-            records = [
-                json.loads(line)
-                for line in jsonl_path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-            json_path = self.run_dir / f"{name}.json"
-            tmp = json_path.with_suffix(".json.tmp")
-            tmp.write_text(
-                json.dumps(records, indent=2, allow_nan=False) + "\n",
-                encoding="utf-8",
-            )
-            tmp.replace(json_path)
+        self._flush()

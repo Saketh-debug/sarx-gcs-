@@ -55,6 +55,7 @@ class ThreadedCamera:
 
         self.cap: Optional[cv2.VideoCapture] = None
         self._picam2 = None
+        self._hw_vflip = False
         self._rpicam_proc: Optional[subprocess.Popen] = None
         self._rpicam_buf: bytearray = bytearray()
         self._rpicam_stderr_tail: deque = deque(maxlen=25)
@@ -89,6 +90,14 @@ class ThreadedCamera:
                 # libcamera "RGB888" outputs [B, G, R] bytes in memory, matching OpenCV BGR directly.
                 "main": {"format": "RGB888", "size": (self.target_width, self.target_height)},
             }
+            self._hw_vflip = False
+            if self.invert_vertical:
+                try:
+                    from libcamera import Transform
+                    config_kwargs["transform"] = Transform(vflip=True)
+                    self._hw_vflip = True
+                except Exception:
+                    self._hw_vflip = False
             sensor_modes = getattr(picam2, "sensor_modes", None) or []
             if any(m.get("size") == (self.target_width, self.target_height) for m in sensor_modes):
                 config_kwargs["sensor"] = {"output_size": (self.target_width, self.target_height)}
@@ -213,13 +222,13 @@ class ThreadedCamera:
                 pass
 
     def _orient_frame(self, frame: np.ndarray) -> np.ndarray:
-        """Applies vertical flip when camera is mounted upside down."""
-        if self.invert_vertical:
+        """Applies vertical flip when camera is mounted upside down (unless done in hardware)."""
+        if self.invert_vertical and not getattr(self, "_hw_vflip", False):
             return cv2.flip(frame, 0)
         return frame
 
     def _apply_picamera2_controls(self, picam2):
-        """Applies fast-shutter / sport exposure controls on IMX219 to reduce aerial motion blur."""
+        """Applies fast-shutter / sport exposure controls and sensor FPS cap on IMX219."""
         try:
             if self.shutter_us > 0:
                 gain = self.analogue_gain if self.analogue_gain > 0 else 4.0
@@ -236,6 +245,13 @@ class ThreadedCamera:
                     "AeExposureMode": controls.AeExposureModeEnum.Short,
                 })
                 print("[Camera] Picamera2 AE exposure mode set to Short (fast shutter)")
+
+            target_fps = float(getattr(self, "target_fps", 0.0) or 0.0)
+            if target_fps > 0:
+                cap_fps = max(8.0, min(15.0, target_fps * 2.0))
+                frame_us = int(round(1_000_000.0 / cap_fps))
+                picam2.set_controls({"FrameDurationLimits": (frame_us, frame_us)})
+                print(f"[Camera] Picamera2 sensor FPS capped to ~{cap_fps:.1f} FPS")
         except Exception as e:
             print(f"[Camera] Warning: could not apply Picamera2 exposure controls: {e}")
 

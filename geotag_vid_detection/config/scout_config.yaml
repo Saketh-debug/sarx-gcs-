@@ -52,9 +52,9 @@ camera:
   # Capture backend: "auto" (prefers Picamera2 on Pi for index 0), "picamera2", or "opencv"
   backend: "auto"
   
-  # Resolution (1640x1232 is the IMX219 native 2x2 binned full-FOV mode)
-  width: 1640
-  height: 1232
+  # Resolution (1280x720 for lower Pi 5 CPU/memory/power load)
+  width: 1280
+  height: 720
   
   # Camera mount angle relative to horizontal drone frame
   #   0.0  = horizontal / forward-looking
@@ -106,8 +106,8 @@ detection:
   # Number of CPU threads for ONNX runtime (set to 4 for Quad-Core Raspberry Pi 4/5)
   cpu_threads: 4
   
-  # Target inference FPS (throttles inference loop to keep Pi CPU cool & prevent thermal throttling)
-  target_fps: 10.0
+  # Target inference FPS (throttles inference loop to keep Pi CPU cool & prevent power brownouts)
+  target_fps: 5.5
 
 geotagging:
   # Deduplication radius in meters (detections closer than this are merged into the same survivor)
@@ -142,11 +142,10 @@ output:
   # Headless mode (true = no OpenCV GUI window, necessary for SSH/flight)
   headless: true
   
-  # Record annotated video into the timestamped run subfolder
-  # MJPG in .mkv (with .avi fallback) is crash-safe and uses minimal Pi 5 CPU
+  # Record annotated video into the timestamped run subfolder (plain MP4)
   record_video: true
   video_filename: ""
-  video_codec: "MJPG"
-  video_extension: ".mkv"
+  video_codec: "mp4v"
+  video_extension: ".mp4"
   update_interval_s: 2.0
   telemetry_log_flush_interval: 10

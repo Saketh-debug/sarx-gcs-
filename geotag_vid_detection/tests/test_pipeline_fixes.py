@@ -42,7 +42,7 @@ class TestPipelineFixes(unittest.TestCase):
                 self.assertEqual(os.path.dirname(p1.video_out_path), p1.output_dir)
                 self.assertTrue(p1.live_json_path.endswith("2026-12-01_16-00-00.json"))
                 self.assertTrue(p1.live_csv_path.endswith("2026-12-01_16-00-00.csv"))
-                self.assertTrue(p1.video_out_path.endswith("2026-12-01_16-00-00.mkv"))
+                self.assertTrue(p1.video_out_path.endswith("2026-12-01_16-00-00.mp4"))
             finally:
                 if p1.param_logger is not None:
                     p1.param_logger.close()
@@ -63,14 +63,17 @@ class TestPipelineFixes(unittest.TestCase):
 
     def test_scout_config_imx219_defaults(self):
         cfg = load_yaml_config("config/scout_config.yaml")
-        self.assertEqual(cfg["camera"]["width"], 1640)
-        self.assertEqual(cfg["camera"]["height"], 1232)
+        self.assertEqual(cfg["camera"]["width"], 1280)
+        self.assertEqual(cfg["camera"]["height"], 720)
+        self.assertEqual(cfg["detection"]["target_fps"], 5.5)
         self.assertAlmostEqual(cfg["camera"]["hfov_deg"], 62.2)
         self.assertEqual(cfg["camera"]["shutter_us"], 0)
         self.assertEqual(cfg["camera"]["exposure_mode"], "sport")
         self.assertEqual(cfg["camera"]["analogue_gain"], 0.0)
         self.assertTrue(cfg["camera"]["invert_vertical"])
         self.assertTrue(cfg["output"]["record_video"])
+        self.assertEqual(cfg["output"]["video_extension"], ".mp4")
+        self.assertEqual(cfg["output"]["video_codec"], "mp4v")
         self.assertEqual(cfg["geotagging"]["min_grazing_angle_deg"], 20.0)
 
     def test_fixed_shutter_sets_analogue_gain(self):

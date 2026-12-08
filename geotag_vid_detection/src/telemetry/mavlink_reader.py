@@ -396,6 +396,8 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
 
                 if msg_type == 'ATTITUDE':
                     # Roll, pitch, yaw are in radians from flight controller IMU
+                    if not (math.isfinite(msg.roll) and math.isfinite(msg.pitch) and math.isfinite(msg.yaw)):
+                        continue
                     with self._lock:
                         self._roll_deg = math.degrees(msg.roll)
                         self._pitch_deg = math.degrees(msg.pitch)
@@ -408,17 +410,25 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
 
                 elif msg_type == 'GLOBAL_POSITION_INT':
                     # lat, lon are in 1e7 degrees, relative_alt in millimeters
+                    lat_deg = msg.lat / 1e7
+                    lon_deg = msg.lon / 1e7
+                    rel_alt_m = msg.relative_alt / 1000.0
+                    vx = msg.vx / 100.0
+                    vy = msg.vy / 100.0
+                    if not (
+                        math.isfinite(lat_deg) and math.isfinite(lon_deg)
+                        and math.isfinite(rel_alt_m) and math.isfinite(vx) and math.isfinite(vy)
+                    ):
+                        continue
                     with self._lock:
-                        self._lat = msg.lat / 1e7
-                        self._lon = msg.lon / 1e7
-                        self._relative_alt = msg.relative_alt / 1000.0
+                        self._lat = lat_deg
+                        self._lon = lon_deg
+                        self._relative_alt = rel_alt_m
                         self._alt_agl = self._relative_alt
                         self._position_time = now_mono
                         self._gps_utc_timestamp = utc_now
                         boot_ms = getattr(msg, "time_boot_ms", None)
                         self._gps_time_boot_ms = int(boot_ms) if boot_ms is not None else None
-                        vx = msg.vx / 100.0
-                        vy = msg.vy / 100.0
                         self._ground_speed = math.sqrt(vx * vx + vy * vy)
                         # heading in centi-degrees
                         if msg.hdg != 65535:
@@ -440,8 +450,8 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                         dist_m = float(msg.current_distance) / 100.0
                         min_cm = getattr(msg, "min_distance", None)
                         max_cm = getattr(msg, "max_distance", None)
-                        in_bounds = dist_m > 0
-                        if min_cm is not None and max_cm is not None and float(max_cm) > 0:
+                        in_bounds = math.isfinite(dist_m) and dist_m > 0
+                        if in_bounds and min_cm is not None and max_cm is not None and float(max_cm) > 0:
                             in_bounds = (float(min_cm) / 100.0) <= dist_m <= (float(max_cm) / 100.0)
                         if in_bounds:
                             with self._lock:
@@ -452,7 +462,7 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
 
                 elif msg_type == 'RANGEFINDER':
                     dist_m = float(msg.distance)
-                    if dist_m > 0:
+                    if math.isfinite(dist_m) and dist_m > 0:
                         with self._lock:
                             self._rangefinder_m = dist_m
                             self._rangefinder_time = now_mono
