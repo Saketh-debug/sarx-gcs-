@@ -126,6 +126,12 @@ geotagging:
   max_bank_deg: 20.0
   max_pitch_deg: 25.0
 
+  # Bounding box anchor point for ground raycasting:
+  #   "bottom_center" = feet/legs (enforced default; eliminates height-parallax bias)
+  #   "center"        = bbox center
+  #   "auto"          = "center" when mount_pitch_deg <= -75 deg, else "bottom_center"
+  anchor_mode: "bottom_center"
+
 output:
   # Base output folder (each run creates a timestamped subfolder: output/YYYY-MM-DD_HH-MM-SS/)
   # Leave filenames empty ("") to name all files after the run timestamp (<timestamp>.json/.csv/.mp4)

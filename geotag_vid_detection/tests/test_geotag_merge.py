@@ -59,6 +59,21 @@ class TestGeotagMerge(unittest.TestCase):
         oblique_track = next(iter(oblique_tracker.active_tracks.values()))
         self.assertEqual((oblique_track.smooth_u, oblique_track.smooth_v), (120.0, 300.0))
 
+    def test_pi_scout_pipeline_enforces_bottom_center(self):
+        from pi_scout_runner import PiScoutPipeline
+
+        # Default (even at nadir -90 deg) must enforce bottom_center
+        p_default = PiScoutPipeline({"camera": {"mount_pitch_deg": -90.0}, "output": {"headless": True}})
+        self.assertEqual(p_default._anchor_mode, "bottom_center")
+
+        # Explicit auto falls back to center at <= -75 deg
+        p_auto = PiScoutPipeline({
+            "camera": {"mount_pitch_deg": -90.0},
+            "geotagging": {"anchor_mode": "auto"},
+            "output": {"headless": True},
+        })
+        self.assertEqual(p_auto._anchor_mode, "center")
+
     def test_mavlink_rangefinder_priority_and_staleness(self):
         reader = PixhawkMavlinkReader(
             default_altitude_m=20.0,

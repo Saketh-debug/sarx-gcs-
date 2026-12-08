@@ -124,6 +124,11 @@ class PiScoutPipeline:
         self.min_grazing_angle_deg = float(geo.get("min_grazing_angle_deg", 20.0))
         self.max_bank_deg = float(geo.get("max_bank_deg", 20.0))
         self.max_pitch_deg = float(geo.get("max_pitch_deg", 25.0))
+        self.anchor_mode_cfg = str(geo.get("anchor_mode", "bottom_center")).strip().lower()
+        if self.anchor_mode_cfg not in ("bottom_center", "center", "auto"):
+            raise ValueError(
+                f"geotagging.anchor_mode must be 'bottom_center', 'center', or 'auto', got {self.anchor_mode_cfg!r}"
+            )
 
         # Output settings: each active detection/recording session gets a unique timestamped subfolder
         out = cfg.get("output", {})
@@ -208,7 +213,9 @@ class PiScoutPipeline:
 
     @property
     def _anchor_mode(self) -> str:
-        return "center" if self.camera_tilt_deg <= -75.0 else "bottom_center"
+        if self.anchor_mode_cfg == "auto":
+            return "center" if self.camera_tilt_deg <= -75.0 else "bottom_center"
+        return self.anchor_mode_cfg
 
     def initialize(self):
         print("\n" + "=" * 78)

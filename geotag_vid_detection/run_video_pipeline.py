@@ -94,7 +94,7 @@ def run_pipeline(
         min_grazing_angle_deg=20.0,
     )
     detector = Yolo11Detector(model_name="yolo11n.pt", confidence_threshold=conf_thresh)
-    tracker = MultiObjectTracker(iou_threshold=0.25, min_hits_to_confirm=4)
+    tracker = MultiObjectTracker(iou_threshold=0.25, min_hits_to_confirm=4, anchor_mode="bottom_center")
     survivor_table = GlobalSurvivorTable(dedup_radius_m=dedup_radius_m, min_detections_to_confirm=4)
 
     # 4. Video Writer

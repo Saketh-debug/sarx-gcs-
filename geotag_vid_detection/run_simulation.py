@@ -87,7 +87,7 @@ def run_simulation(
     ground_truth = generate_virtual_survivors(origin_lat, origin_lon, num_survivors=8)
 
     # 3. Initialize Tracker & Deduplication Registry
-    tracker = MultiObjectTracker(iou_threshold=0.2, min_hits_to_confirm=min_track_frames)
+    tracker = MultiObjectTracker(iou_threshold=0.2, min_hits_to_confirm=min_track_frames, anchor_mode="bottom_center")
     survivor_table = GlobalSurvivorTable(
         dedup_radius_m=16.0,  # Tuned to measured localization error threshold
         min_detections_to_confirm=min_track_frames,
