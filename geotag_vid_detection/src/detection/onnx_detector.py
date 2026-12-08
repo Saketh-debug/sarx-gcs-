@@ -1,7 +1,8 @@
 """
 Pi-Optimized ONNX Runtime Person Detector
 Zero-PyTorch dependency, minimal RAM (~60MB), optimized for Raspberry Pi 4/5 CPU.
-Filters exclusively for class 0 ('person') directly in vectorized NumPy post-processing.
+Supports both YOLO26 end-to-end NMS-free output ([1, 300, 6]) and legacy raw
+YOLO11/YOLOv8 output ([1, 84, N_anchors]), filtering exclusively for class 0 ('person').
 """
 
 import os
@@ -22,7 +23,7 @@ class OnnxPersonDetector(BaseDetector):
 
     def __init__(
         self,
-        model_path: str = "models/yolo11n_640.onnx",
+        model_path: str = "models/yolo26n_640.onnx",
         confidence_threshold: float = 0.35,
         nms_threshold: float = 0.45,
         num_threads: int = 4,
@@ -100,10 +101,17 @@ class OnnxPersonDetector(BaseDetector):
         blob = cv2.dnn.blobFromImage(pad_img, 1.0 / 255.0, self.input_shape, swapRB=True)
 
         # 2. Run ONNX Inference
-        outputs = self.session.run(None, {self.input_name: blob})[0]  # shape: [1, 84, N_anchors]
+        outputs = self.session.run(None, {self.input_name: blob})[0]
+
+        # 3. Post-process depending on model head layout:
+        #    - YOLO26 end-to-end NMS-free head: [1, N, 6] -> [x1, y1, x2, y2, conf, cls_id]
+        #    - Legacy raw head (YOLO11/YOLOv8): [1, 84, N_anchors]
+        if outputs.ndim == 3 and outputs.shape[2] == 6:
+            return self._postprocess_end2end(outputs[0], ratio, dw, dh, orig_w, orig_h, frame_idx, timestamp, t_start)
+
         out = outputs[0].T  # [N_anchors, 84]
 
-        # 3. Fast Vectorized Filtering: Person class is index 4
+        # Fast Vectorized Filtering: Person class is index 4
         # Columns: 0=cx, 1=cy, 2=w, 3=h, 4=person_score, ...
         boxes = out[:, :4]
         person_scores = out[:, 4]
@@ -152,6 +160,55 @@ class OnnxPersonDetector(BaseDetector):
                 xmax=float(x2[idx]),
                 ymax=float(y2[idx]),
                 confidence=float(valid_scores[idx]),
+                class_id=0,
+                class_name="person",
+            )
+            detections.append(Detection(
+                bbox=bbox,
+                frame_idx=frame_idx,
+                timestamp=timestamp,
+            ))
+
+        self.last_inference_ms = (time.monotonic() - t_start) * 1000.0
+        return detections
+
+    def _postprocess_end2end(
+        self,
+        preds: np.ndarray,
+        ratio: float,
+        dw: float,
+        dh: float,
+        orig_w: int,
+        orig_h: int,
+        frame_idx: int,
+        timestamp: float,
+        t_start: float,
+    ) -> List[Detection]:
+        """Post-processes YOLO26 end-to-end [N, 6] detections (x1, y1, x2, y2, conf, cls_id)."""
+        if preds.size == 0:
+            self.last_inference_ms = (time.monotonic() - t_start) * 1000.0
+            return []
+
+        mask = (preds[:, 4] >= self.confidence_threshold) & (preds[:, 5].astype(int) == 0)
+        if not np.any(mask):
+            self.last_inference_ms = (time.monotonic() - t_start) * 1000.0
+            return []
+
+        valid = preds[mask]
+        x1 = np.clip((valid[:, 0] - dw) / ratio, 0, orig_w)
+        y1 = np.clip((valid[:, 1] - dh) / ratio, 0, orig_h)
+        x2 = np.clip((valid[:, 2] - dw) / ratio, 0, orig_w)
+        y2 = np.clip((valid[:, 3] - dh) / ratio, 0, orig_h)
+        confs = valid[:, 4]
+
+        detections: List[Detection] = []
+        for i in range(len(valid)):
+            bbox = BoundingBox(
+                xmin=float(x1[i]),
+                ymin=float(y1[i]),
+                xmax=float(x2[i]),
+                ymax=float(y2[i]),
+                confidence=float(confs[i]),
                 class_id=0,
                 class_name="person",
             )

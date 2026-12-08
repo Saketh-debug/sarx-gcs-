@@ -4,7 +4,7 @@ Includes:
 - Interactive click-to-place survivors with exact pixel-to-meter mapping
 - Adjustable Deduplication / Clustering Radius ([+] / [-] buttons and hotkeys) with visual cluster circles
 - Full Survivor Target Registry table showing estimated Lat/Lon, True Lat/Lon, Error in meters, and Status
-- Real-time 2D Tactical Map and 3D FPV Drone Camera Viewport (YOLO11 bounding boxes and HUD)
+- Real-time 2D Tactical Map and 3D FPV Drone Camera Viewport (YOLO26 bounding boxes and HUD)
 """
 
 import sys
@@ -339,7 +339,7 @@ class DesktopSimulator:
                         (self.map_x0, 815), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (140, 155, 175), 1)
 
             # =========================================================
-            # RIGHT TOP: SCOUT FPV CAMERA VIEWPORT (YOLO11n ONBOARD)
+            # RIGHT TOP: SCOUT FPV CAMERA VIEWPORT (YOLO26n ONBOARD)
             # =========================================================
             fpv_x0, fpv_y0, fpv_w, fpv_h = 710, 50, 840, 390
             fpv = np.zeros((fpv_h, fpv_w, 3), dtype=np.uint8)
@@ -384,7 +384,7 @@ class DesktopSimulator:
 
             canvas[fpv_y0:fpv_y0 + fpv_h, fpv_x0:fpv_x0 + fpv_w] = fpv
             cv2.rectangle(canvas, (fpv_x0, fpv_y0), (fpv_x0 + fpv_w, fpv_y0 + fpv_h), (70, 90, 120), 2)
-            cv2.putText(canvas, "SCOUT ONBOARD FPV CAMERA (YOLO11n DETECTOR)", (fpv_x0, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (230, 230, 230), 2)
+            cv2.putText(canvas, "SCOUT ONBOARD FPV CAMERA (YOLO26n DETECTOR)", (fpv_x0, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (230, 230, 230), 2)
 
             # =========================================================
             # RIGHT BOTTOM: SURVIVOR TARGET REGISTRY & TELEMETRY TABLE

@@ -1,5 +1,5 @@
 """
-Ultralytics YOLO11 Lightweight Person Detector
+Ultralytics YOLO26 Lightweight Person Detector
 Configured for person-only class filtering (COCO class 0).
 """
 
@@ -10,15 +10,15 @@ from ..core.types import Detection, BoundingBox
 from .base import BaseDetector
 
 
-class Yolo11Detector(BaseDetector):
+class Yolo26Detector(BaseDetector):
     """
-    YOLO11 detector (nano/small) for Raspberry Pi 5 / offline benchmark.
+    YOLO26 detector (nano/small) for Raspberry Pi 5 / offline benchmark.
     Filters exclusively for class 0 ('person').
     """
 
     def __init__(
         self,
-        model_name: str = "yolo11n.pt",
+        model_name: str = "yolo26n.pt",
         confidence_threshold: float = 0.35,
         device: str = "cpu",
         imgsz: int = 640,
@@ -80,3 +80,7 @@ class Yolo11Detector(BaseDetector):
             ))
 
         return detections
+
+
+# Backwards-compatible alias for legacy imports
+Yolo11Detector = Yolo26Detector

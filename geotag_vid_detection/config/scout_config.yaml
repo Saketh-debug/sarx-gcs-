@@ -89,10 +89,10 @@ detection:
   backend: "auto"
 
   # Primary NCNN model directory (exported via tools/export_ncnn.py)
-  model_path: "models/yolo11n_ncnn_model"
+  model_path: "models/yolo26n_ncnn_model"
 
   # Fallback ONNX model when NCNN model/runtime is unavailable
-  fallback_onnx_path: "models/yolo11n_480.onnx"
+  fallback_onnx_path: "models/yolo26n_640.onnx"
 
   # Square inference input size (multiple of 32; 640 for higher Pi FPS, 1280 for distant targets)
   imgsz: 640

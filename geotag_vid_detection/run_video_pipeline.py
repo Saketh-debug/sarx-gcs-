@@ -1,7 +1,7 @@
 """
 Real Video Geotagging & Deduplication Pipeline Runner
 Processes real drone/aerial video footage with DJI SRT telemetry or simulated flight stream:
-1. Runs YOLO11n person detection on video frames
+1. Runs YOLO26n person detection on video frames
 2. Tracks survivors across frames with MultiObjectTracker
 3. Ray-casts foot contact points to ground coordinates (WGS84 Lat/Lon)
 4. Deduplicates detections into unique survivor targets
@@ -26,7 +26,7 @@ from src.geometry.camera import CameraModel
 from src.geometry.raycast import RayCastEngine
 from src.telemetry.srt_parser import DjiSrtTelemetryReader
 from src.telemetry.synthetic import SyntheticFlightSimulator
-from src.detection.yolo_detector import Yolo11Detector
+from src.detection.yolo_detector import Yolo26Detector
 from src.tracking.tracker import MultiObjectTracker
 from src.geotagging.dedup_table import GlobalSurvivorTable
 
@@ -93,7 +93,7 @@ def run_pipeline(
         max_usable_range_m=70.0,
         min_grazing_angle_deg=20.0,
     )
-    detector = Yolo11Detector(model_name="yolo11n.pt", confidence_threshold=conf_thresh)
+    detector = Yolo26Detector(model_name="yolo26n.pt", confidence_threshold=conf_thresh)
     tracker = MultiObjectTracker(iou_threshold=0.25, min_hits_to_confirm=4, anchor_mode="bottom_center")
     survivor_table = GlobalSurvivorTable(dedup_radius_m=dedup_radius_m, min_detections_to_confirm=4)
 
@@ -104,7 +104,7 @@ def run_pipeline(
     frame_idx = 0
     t0 = time.time()
 
-    print("[+] Processing video frames with YOLO11n and Ray-Casting...\n")
+    print("[+] Processing video frames with YOLO26n and Ray-Casting...\n")
 
     while True:
         ret, frame = cap.read()
@@ -127,7 +127,7 @@ def run_pipeline(
                 ground_speed=6.0,
             )
 
-        # A. Detect Persons with YOLO11n
+        # A. Detect Persons with YOLO26n
         detections = detector.detect(frame, frame_idx=frame_idx, timestamp=timestamp)
 
         # B. Multi-Object Tracking

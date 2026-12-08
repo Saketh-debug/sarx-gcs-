@@ -5,7 +5,7 @@ Evaluates camera mount pitch angles from -15° (shallow forward) to -90° (nadir
 across multiple altitudes, measuring:
 1. Ground Footprint Area (m²) and survey swath width
 2. Error Sensitivity (meters shifted per degree of drone pitch jitter)
-3. Ground Sampling Distance (GSD) & Person Pixel Height (for YOLO11n detection recall)
+3. Ground Sampling Distance (GSD) & Person Pixel Height (for YOLO26n detection recall)
 4. Time-in-View (seconds a survivor remains in frame at cruise speed)
 """
 
@@ -188,7 +188,7 @@ def run_angle_analysis(
         axs[0, 0].grid(True)
 
         axs[0, 1].set_title("Person Height in Frame (pixels)")
-        axs[0, 1].axhline(y=20, color='r', linestyle='--', label='YOLO11n Min Reliable Threshold (20px)')
+        axs[0, 1].axhline(y=20, color='r', linestyle='--', label='YOLO26n Min Reliable Threshold (20px)')
         axs[0, 1].set_xlabel("Camera Mount Tilt (deg)")
         axs[0, 1].set_ylabel("Height (px)")
         axs[0, 1].legend()

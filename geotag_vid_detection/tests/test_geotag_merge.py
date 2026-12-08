@@ -201,6 +201,41 @@ class TestGeotagMerge(unittest.TestCase):
             self.assertTrue(Path(pipeline.video_out_path).exists())
             self.assertGreater(Path(pipeline.video_out_path).stat().st_size, 0)
 
+    def test_onnx_detector_supports_yolo26_end2end_output(self):
+        class _FakeSession:
+            def run(self, _outputs, _feeds):
+                preds = np.zeros((1, 300, 6), dtype=np.float32)
+                # Person (class 0) above threshold inside 640x640 letterboxed 640x480 image (dw=0, dh=80, ratio=1.0)
+                preds[0, 0] = [100.0, 180.0, 200.0, 380.0, 0.85, 0.0]
+                # Non-person (class 2) above threshold -> must be filtered out
+                preds[0, 1] = [10.0, 90.0, 50.0, 150.0, 0.95, 2.0]
+                # Person below threshold -> must be filtered out
+                preds[0, 2] = [300.0, 200.0, 350.0, 300.0, 0.10, 0.0]
+                return [preds]
+
+        detector = OnnxPersonDetector.__new__(OnnxPersonDetector)
+        detector.model_path = "models/yolo26n_640.onnx"
+        detector.confidence_threshold = 0.25
+        detector.nms_threshold = 0.45
+        detector.num_threads = 4
+        detector.session = _FakeSession()
+        detector.input_name = "images"
+        detector.input_shape = (640, 640)
+        detector.last_inference_ms = 0.0
+
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        detections = detector.detect(image, frame_idx=5, timestamp=1.25)
+
+        self.assertEqual(len(detections), 1)
+        det = detections[0]
+        self.assertEqual(det.bbox.class_id, 0)
+        self.assertEqual(det.bbox.class_name, "person")
+        self.assertAlmostEqual(det.bbox.confidence, 0.85, places=5)
+        self.assertAlmostEqual(det.bbox.xmin, 100.0, places=2)
+        self.assertAlmostEqual(det.bbox.ymin, 100.0, places=2)
+        self.assertAlmostEqual(det.bbox.xmax, 200.0, places=2)
+        self.assertAlmostEqual(det.bbox.ymax, 300.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,4 @@
-"""Export YOLO11n weights to NCNN format for Raspberry Pi 5."""
+"""Export YOLO26n weights to NCNN format for Raspberry Pi 5."""
 
 import argparse
 from pathlib import Path
@@ -7,12 +7,12 @@ from ultralytics import YOLO
 
 ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "models"
-WEIGHTS_PATH = MODELS_DIR / "yolo11n.pt"
-MODEL_NAME = "yolo11n_ncnn_model"
+WEIGHTS_PATH = MODELS_DIR / "yolo26n.pt"
+MODEL_NAME = "yolo26n_ncnn_model"
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Export YOLO11n to NCNN.")
+    parser = argparse.ArgumentParser(description="Export YOLO26n to NCNN.")
     parser.add_argument(
         "--imgsz",
         type=int,
@@ -23,7 +23,7 @@ def parse_args() -> argparse.Namespace:
         "--weights",
         type=Path,
         default=WEIGHTS_PATH,
-        help="Path to YOLO11n .pt weights",
+        help="Path to YOLO26n .pt weights",
     )
     args = parser.parse_args()
     if args.imgsz <= 0 or args.imgsz % 32 != 0:

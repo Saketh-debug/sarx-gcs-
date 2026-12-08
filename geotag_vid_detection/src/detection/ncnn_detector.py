@@ -1,5 +1,5 @@
 """
-NCNN Person Detector (YOLO11n NCNN) for Raspberry Pi 5 ARM NEON.
+NCNN Person Detector (YOLO26n NCNN) for Raspberry Pi 5 ARM NEON.
 Filters strictly for class 0 ('person') and records per-frame inference_ms.
 """
 
@@ -13,11 +13,11 @@ from .base import BaseDetector
 
 
 class NcnnPersonDetector(BaseDetector):
-    """YOLO11n NCNN detector via Ultralytics NCNN runtime."""
+    """YOLO26n NCNN detector via Ultralytics NCNN runtime."""
 
     def __init__(
         self,
-        model_path: str = "models/yolo11n_ncnn_model",
+        model_path: str = "models/yolo26n_ncnn_model",
         confidence_threshold: float = 0.25,
         nms_threshold: float = 0.45,
         imgsz: int = 640,

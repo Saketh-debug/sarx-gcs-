@@ -108,8 +108,8 @@ class PiScoutPipeline:
         # Detection settings
         det = cfg.get("detection", {})
         self.det_backend = str(det.get("backend", "auto")).lower()
-        self.model_path = det.get("model_path", "models/yolo11n_ncnn_model")
-        self.fallback_onnx_path = det.get("fallback_onnx_path", "models/yolo11n_480.onnx")
+        self.model_path = det.get("model_path", "models/yolo26n_ncnn_model")
+        self.fallback_onnx_path = det.get("fallback_onnx_path", "models/yolo26n_640.onnx")
         self.imgsz = int(det.get("imgsz", 640))
         self.confidence_thresh = float(det.get("confidence_threshold", 0.25))
         self.nms_thresh = float(det.get("nms_threshold", 0.45))
@@ -573,9 +573,13 @@ class PiScoutPipeline:
                             self.video_writer.write(frame)
 
                         if not self.headless:
-                            cv2.imshow("NIDAR Pi Scout Live", frame)
-                            if cv2.waitKey(1) & 0xFF == ord('q'):
-                                break
+                            try:
+                                cv2.imshow("NIDAR Pi Scout Live", frame)
+                                if cv2.waitKey(1) & 0xFF == ord('q'):
+                                    break
+                            except cv2.error as exc:
+                                print(f"[WARN] OpenCV GUI unavailable ({exc}); switching to headless mode.")
+                                self.headless = True
 
                 # 8. Adaptive CPU Throttling (Preserve Pi Thermals on live camera)
                 if not self.camera.is_video_file:
@@ -696,7 +700,10 @@ class PiScoutPipeline:
             self.param_logger.close()
             self.param_logger = None
         if not self.headless:
-            cv2.destroyAllWindows()
+            try:
+                cv2.destroyAllWindows()
+            except cv2.error:
+                pass
 
         confirmed = self.survivor_table.get_confirmed_survivors() if self.survivor_table else []
         if self.live_json_path and self.live_csv_path:
@@ -761,7 +768,7 @@ def build_arg_parser(defaults: Dict[str, Any]) -> argparse.ArgumentParser:
     parser.add_argument("--backend", default=det.get("backend", "auto"),
                         choices=["auto", "ncnn", "onnx"],
                         help="Detection backend: auto (NCNN primary, ONNX fallback), ncnn, or onnx")
-    parser.add_argument("--model", default=det.get("model_path", "models/yolo11n_ncnn_model"),
+    parser.add_argument("--model", default=det.get("model_path", "models/yolo26n_ncnn_model"),
                         help="Path to NCNN model directory or ONNX model")
     parser.add_argument("--imgsz", type=int, default=det.get("imgsz", 640),
                         help="Square inference input size for NCNN (multiple of 32)")
