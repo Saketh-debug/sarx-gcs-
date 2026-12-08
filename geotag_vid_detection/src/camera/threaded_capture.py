@@ -10,7 +10,8 @@ import shutil
 import subprocess
 import threading
 import warnings
-from typing import Optional, Tuple
+from collections import deque
+from typing import Any, Dict, Optional, Tuple
 import numpy as np
 import cv2
 
@@ -55,6 +56,8 @@ class ThreadedCamera:
         self.cap: Optional[cv2.VideoCapture] = None
         self._picam2 = None
         self._rpicam_proc: Optional[subprocess.Popen] = None
+        self._rpicam_buf: bytearray = bytearray()
+        self._rpicam_stderr_tail: deque = deque(maxlen=25)
         self._backend: str = "opencv"  # "opencv", "picamera2", or "rpicam"
 
         self._running = False
@@ -78,12 +81,18 @@ class ThreadedCamera:
     def _init_csi_camera(self) -> bool:
         """Attempts to initialize Raspberry Pi CSI camera (e.g. IMX219) via Picamera2 or rpicam-vid."""
         # 1. Try Picamera2 (native Python libcamera binding)
+        picam2 = None
         try:
             from picamera2 import Picamera2
             picam2 = Picamera2()
-            config = picam2.create_preview_configuration(
-                main={"format": "RGB888", "size": (self.target_width, self.target_height)}
-            )
+            config_kwargs: Dict[str, Any] = {
+                # libcamera "RGB888" outputs [B, G, R] bytes in memory, matching OpenCV BGR directly.
+                "main": {"format": "RGB888", "size": (self.target_width, self.target_height)},
+            }
+            sensor_modes = getattr(picam2, "sensor_modes", None) or []
+            if any(m.get("size") == (self.target_width, self.target_height) for m in sensor_modes):
+                config_kwargs["sensor"] = {"output_size": (self.target_width, self.target_height)}
+            config = picam2.create_preview_configuration(**config_kwargs)
             picam2.configure(config)
             self._apply_picamera2_controls(picam2)
             picam2.start()
@@ -101,13 +110,16 @@ class ThreadedCamera:
                 self.total_frames = -1
                 print(f"[Camera] Initialized Raspberry Pi CSI camera via Picamera2 ({self.actual_width}x{self.actual_height})")
                 return True
-            picam2.stop()
-        except Exception:
-            pass
+            self._close_picam2(picam2)
+            print("[Camera] Warning: Picamera2 returned empty initial frame; trying rpicam-vid fallback...")
+        except Exception as e:
+            self._close_picam2(picam2)
+            print(f"[Camera] Picamera2 unavailable/failed ({type(e).__name__}: {e}); trying rpicam-vid fallback...")
 
-        # 2. Fallback to rpicam-vid / libcamera-vid raw YUV420 pipe (no extra Python packages required)
+        # 2. Fallback to rpicam-vid / libcamera-vid MJPEG pipe (stride-safe at any resolution)
         rpicam_bin = shutil.which("rpicam-vid") or shutil.which("libcamera-vid")
         if rpicam_bin:
+            proc = None
             try:
                 fps_int = max(1, int(round(self.target_fps)))
                 cmd = [
@@ -118,7 +130,9 @@ class ThreadedCamera:
                     "--height", str(self.target_height),
                     "--framerate", str(fps_int),
                     "--denoise", "cdn_off",
-                    "--codec", "yuv420",
+                    "--codec", "mjpeg",
+                    "--quality", "92",
+                    "--flush",
                     "-o", "-",
                 ]
                 if self.shutter_us > 0:
@@ -127,13 +141,22 @@ class ThreadedCamera:
                         cmd.extend(["--gain", str(self.analogue_gain)])
                 elif self.exposure_mode in ("sport", "short"):
                     cmd.extend(["--exposure", "sport"])
+                self._rpicam_buf.clear()
+                self._rpicam_stderr_tail.clear()
                 proc = subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    bufsize=self.target_width * self.target_height * 3 // 2,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
                 )
-                frame = self._read_yuv420_frame(proc.stdout, self.target_width, self.target_height)
+                if proc.stderr is not None:
+                    threading.Thread(
+                        target=self._drain_stderr,
+                        args=(proc.stderr, self._rpicam_stderr_tail),
+                        daemon=True,
+                        name="Camera-Stderr",
+                    ).start()
+                frame = self._read_mjpeg_frame(proc.stdout, self._rpicam_buf)
                 if frame is not None:
                     frame = self._orient_frame(frame)
                     self._rpicam_proc = proc
@@ -145,13 +168,49 @@ class ThreadedCamera:
                     self.actual_height = frame.shape[0]
                     self.actual_fps = float(fps_int)
                     self.total_frames = -1
-                    print(f"[Camera] Initialized Raspberry Pi CSI camera via {rpicam_bin} ({self.actual_width}x{self.actual_height} @ {fps_int} FPS)")
+                    print(f"[Camera] Initialized Raspberry Pi CSI camera via {rpicam_bin} MJPEG ({self.actual_width}x{self.actual_height} @ {fps_int} FPS)")
                     return True
                 proc.terminate()
+                err_tail = " | ".join(self._rpicam_stderr_tail)
+                if err_tail:
+                    print(f"[Camera] {rpicam_bin} exited without frames: {err_tail}")
             except Exception as e:
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
                 print(f"[Camera] {rpicam_bin} initialization failed: {e}")
 
         return False
+
+    @staticmethod
+    def _close_picam2(picam2) -> None:
+        if picam2 is None:
+            return
+        try:
+            picam2.stop()
+        except Exception:
+            pass
+        try:
+            picam2.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _drain_stderr(stream, tail: deque) -> None:
+        try:
+            for raw_line in iter(stream.readline, b""):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line:
+                    tail.append(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     def _orient_frame(self, frame: np.ndarray) -> np.ndarray:
         """Applies vertical flip when camera is mounted upside down."""
@@ -181,17 +240,39 @@ class ThreadedCamera:
             print(f"[Camera] Warning: could not apply Picamera2 exposure controls: {e}")
 
     @staticmethod
-    def _read_yuv420_frame(stream, width: int, height: int) -> Optional[np.ndarray]:
-        """Reads exactly one YUV420 frame from a subprocess stdout stream and converts to BGR."""
-        frame_bytes = width * height * 3 // 2
-        buf = bytearray()
-        while len(buf) < frame_bytes:
-            chunk = stream.read(frame_bytes - len(buf))
+    def _read_mjpeg_frame(
+        stream,
+        buf: bytearray,
+        chunk_size: int = 65536,
+        max_buffer_bytes: int = 8 * 1024 * 1024,
+    ) -> Optional[np.ndarray]:
+        """Reads and decodes the next JPEG frame from an MJPEG byte stream."""
+        if stream is None:
+            return None
+        while True:
+            start = buf.find(b"\xff\xd8")
+            if start != -1:
+                if start > 0:
+                    del buf[:start]
+                end = buf.find(b"\xff\xd9", 2)
+                if end != -1:
+                    jpeg_bytes = bytes(buf[: end + 2])
+                    del buf[: end + 2]
+                    frame = cv2.imdecode(np.frombuffer(jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if frame is not None and frame.size > 0:
+                        return frame
+                    continue
+            elif len(buf) > 1:
+                # Keep trailing 0xFF in case an SOI marker spans two read chunks.
+                del buf[:-1]
+
+            if len(buf) > max_buffer_bytes:
+                buf.clear()
+
+            chunk = stream.read(chunk_size)
             if not chunk:
                 return None
             buf.extend(chunk)
-        yuv = np.frombuffer(buf, dtype=np.uint8).reshape((height * 3 // 2, width))
-        return cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
 
     def _init_source(self):
         is_cam_index = isinstance(self.source, int) or (
@@ -289,9 +370,7 @@ class ThreadedCamera:
                     ret = False
             elif self._backend == "rpicam" and self._rpicam_proc is not None:
                 if self._rpicam_proc.poll() is None and self._rpicam_proc.stdout is not None:
-                    frame = self._read_yuv420_frame(
-                        self._rpicam_proc.stdout, self.actual_width, self.actual_height
-                    )
+                    frame = self._read_mjpeg_frame(self._rpicam_proc.stdout, self._rpicam_buf)
                     ret = frame is not None
                 else:
                     ret = False
@@ -359,10 +438,7 @@ class ThreadedCamera:
             self.cap.release()
             self.cap = None
         if self._picam2 is not None:
-            try:
-                self._picam2.stop()
-            except Exception:
-                pass
+            self._close_picam2(self._picam2)
             self._picam2 = None
         if self._rpicam_proc is not None:
             try:

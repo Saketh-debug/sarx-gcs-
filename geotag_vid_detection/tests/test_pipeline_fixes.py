@@ -1,8 +1,12 @@
+import io
 import os
+import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
+import cv2
 import numpy as np
 
 from src.camera.threaded_capture import ThreadedCamera
@@ -19,23 +23,31 @@ class TestPipelineFixes(unittest.TestCase):
                     "directory": tmpdir,
                     "live_json_filename": "",
                     "live_csv_filename": "",
-                    "record_video": True,
+                    "record_video": False,
                     "video_filename": "",
                 }
             }
             with patch("pi_scout_runner.time.strftime", side_effect=["2026-12-01_16-00-00", "2026-12-01_16-05-00"]):
                 p1 = PiScoutPipeline(cfg)
+                p1._start_session()
                 p2 = PiScoutPipeline(cfg)
+                p2._start_session()
 
-            self.assertNotEqual(p1.output_dir, p2.output_dir)
-            self.assertTrue(os.path.isdir(p1.output_dir))
-            self.assertTrue(os.path.isdir(p2.output_dir))
-            self.assertEqual(os.path.dirname(p1.live_json_path), p1.output_dir)
-            self.assertEqual(os.path.dirname(p1.live_csv_path), p1.output_dir)
-            self.assertEqual(os.path.dirname(p1.video_out_path), p1.output_dir)
-            self.assertTrue(p1.live_json_path.endswith("2026-12-01_16-00-00.json"))
-            self.assertTrue(p1.live_csv_path.endswith("2026-12-01_16-00-00.csv"))
-            self.assertTrue(p1.video_out_path.endswith("2026-12-01_16-00-00.mp4"))
+            try:
+                self.assertNotEqual(p1.output_dir, p2.output_dir)
+                self.assertTrue(os.path.isdir(p1.output_dir))
+                self.assertTrue(os.path.isdir(p2.output_dir))
+                self.assertEqual(os.path.dirname(p1.live_json_path), p1.output_dir)
+                self.assertEqual(os.path.dirname(p1.live_csv_path), p1.output_dir)
+                self.assertEqual(os.path.dirname(p1.video_out_path), p1.output_dir)
+                self.assertTrue(p1.live_json_path.endswith("2026-12-01_16-00-00.json"))
+                self.assertTrue(p1.live_csv_path.endswith("2026-12-01_16-00-00.csv"))
+                self.assertTrue(p1.video_out_path.endswith("2026-12-01_16-00-00.mkv"))
+            finally:
+                if p1.param_logger is not None:
+                    p1.param_logger.close()
+                if p2.param_logger is not None:
+                    p2.param_logger.close()
 
     def test_mavlink_get_telemetry_at_closest_timestamp(self):
         reader = PixhawkMavlinkReader(mock_if_missing=True)
@@ -51,11 +63,13 @@ class TestPipelineFixes(unittest.TestCase):
 
     def test_scout_config_imx219_defaults(self):
         cfg = load_yaml_config("config/scout_config.yaml")
+        self.assertEqual(cfg["camera"]["width"], 1640)
+        self.assertEqual(cfg["camera"]["height"], 1232)
         self.assertAlmostEqual(cfg["camera"]["hfov_deg"], 62.2)
         self.assertEqual(cfg["camera"]["shutter_us"], 0)
         self.assertEqual(cfg["camera"]["exposure_mode"], "sport")
         self.assertEqual(cfg["camera"]["analogue_gain"], 0.0)
-        self.assertFalse(cfg["camera"]["invert_vertical"])
+        self.assertTrue(cfg["camera"]["invert_vertical"])
         self.assertTrue(cfg["output"]["record_video"])
         self.assertEqual(cfg["geotagging"]["min_grazing_angle_deg"], 20.0)
 
@@ -117,6 +131,107 @@ class TestPipelineFixes(unittest.TestCase):
             p_false = PiScoutPipeline({"camera": {"invert_vertical": False}, "output": {"directory": tmpdir}})
             self.assertTrue(p_true.invert_vertical)
             self.assertFalse(p_false.invert_vertical)
+
+    def test_read_mjpeg_frame_handles_fragmented_and_multi_frame_stream(self):
+        img1 = np.full((1232, 1640, 3), 40, dtype=np.uint8)
+        img2 = np.full((1232, 1640, 3), 200, dtype=np.uint8)
+        ok1, enc1 = cv2.imencode(".jpg", img1)
+        ok2, enc2 = cv2.imencode(".jpg", img2)
+        self.assertTrue(ok1 and ok2)
+
+        # Prefix noise + split across SOI marker (0xFF | 0xD8) + back-to-back frames
+        payload = b"\x00\x11\x22" + enc1.tobytes() + enc2.tobytes()
+        stream = io.BytesIO(payload)
+        buf = bytearray()
+
+        f1 = ThreadedCamera._read_mjpeg_frame(stream, buf, chunk_size=4)
+        self.assertIsNotNone(f1)
+        self.assertEqual(f1.shape, (1232, 1640, 3))
+        self.assertLess(float(f1.mean()), 80.0)
+
+        f2 = ThreadedCamera._read_mjpeg_frame(stream, buf, chunk_size=1024)
+        self.assertIsNotNone(f2)
+        self.assertEqual(f2.shape, (1232, 1640, 3))
+        self.assertGreater(float(f2.mean()), 160.0)
+
+        self.assertIsNone(ThreadedCamera._read_mjpeg_frame(stream, buf, chunk_size=1024))
+
+    def test_init_csi_camera_picamera2_failure_closes_and_falls_back_to_mjpeg(self):
+        cam = ThreadedCamera.__new__(ThreadedCamera)
+        cam.target_width = 1640
+        cam.target_height = 1232
+        cam.target_fps = 10.0
+        cam.shutter_us = 0
+        cam.exposure_mode = "sport"
+        cam.analogue_gain = 0.0
+        cam.invert_vertical = True
+        cam._picam2 = None
+        cam._rpicam_proc = None
+        cam._rpicam_buf = bytearray()
+        from collections import deque
+        cam._rpicam_stderr_tail = deque(maxlen=25)
+
+        mock_picam2 = MagicMock()
+        mock_picam2.sensor_modes = [{"size": (1640, 1232)}]
+        mock_picam2.start.side_effect = RuntimeError("ABI mismatch")
+        fake_picam_mod = types.SimpleNamespace(Picamera2=MagicMock(return_value=mock_picam2))
+
+        img = np.zeros((1232, 1640, 3), dtype=np.uint8)
+        ok, enc = cv2.imencode(".jpg", img)
+        self.assertTrue(ok)
+        mock_proc = MagicMock()
+        mock_proc.stdout = io.BytesIO(enc.tobytes())
+        mock_proc.stderr = None
+
+        with patch.dict(sys.modules, {"picamera2": fake_picam_mod}), \
+             patch("src.camera.threaded_capture.shutil.which", return_value="/usr/bin/rpicam-vid"), \
+             patch("src.camera.threaded_capture.subprocess.Popen", return_value=mock_proc) as popen_mock:
+            ok_init = cam._init_csi_camera()
+
+        self.assertTrue(ok_init)
+        mock_picam2.close.assert_called_once()
+        self.assertEqual(cam._backend, "rpicam")
+        self.assertEqual((cam.actual_width, cam.actual_height), (1640, 1232))
+        called_cmd = popen_mock.call_args[0][0]
+        self.assertIn("--codec", called_cmd)
+        self.assertEqual(called_cmd[called_cmd.index("--codec") + 1], "mjpeg")
+        self.assertNotIn("yuv420", called_cmd)
+
+    def test_init_csi_camera_picamera2_selects_matching_sensor_mode(self):
+        cam = ThreadedCamera.__new__(ThreadedCamera)
+        cam.target_width = 1640
+        cam.target_height = 1232
+        cam.target_fps = 10.0
+        cam.shutter_us = 0
+        cam.exposure_mode = "auto"
+        cam.analogue_gain = 0.0
+        cam.invert_vertical = False
+        cam._picam2 = None
+        cam._rpicam_proc = None
+        cam._rpicam_buf = bytearray()
+        from collections import deque
+        cam._rpicam_stderr_tail = deque(maxlen=25)
+        cam._thread = None
+        cam._running = False
+        cam.cap = None
+
+        mock_picam2 = MagicMock()
+        mock_picam2.sensor_modes = [{"size": (1640, 1232)}, {"size": (3280, 2464)}]
+        mock_picam2.capture_array.return_value = np.zeros((1232, 1640, 3), dtype=np.uint8)
+        fake_picam_mod = types.SimpleNamespace(Picamera2=MagicMock(return_value=mock_picam2))
+
+        with patch.dict(sys.modules, {"picamera2": fake_picam_mod}):
+            ok_init = cam._init_csi_camera()
+
+        self.assertTrue(ok_init)
+        self.assertEqual(cam._backend, "picamera2")
+        mock_picam2.create_preview_configuration.assert_called_once_with(
+            main={"format": "RGB888", "size": (1640, 1232)},
+            sensor={"output_size": (1640, 1232)},
+        )
+        cam.stop()
+        mock_picam2.stop.assert_called_once()
+        mock_picam2.close.assert_called_once()
 
 
 if __name__ == "__main__":

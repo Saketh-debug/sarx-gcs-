@@ -7,7 +7,7 @@ This guide explains how to configure, test, and fly the human detection and grou
 ## 1. Zero Hardcoding: The Configuration System
 
 All flight parameters, connection ports, baud rates, camera angles, and model settings are centralized in:
-👉 [config/scout_config.yaml](file:///c:/Users/Charan/OneDrive/Desktop/Projects/Drone/config/scout_config.yaml)
+👉 [config/scout_config.yaml](config/scout_config.yaml)
 
 You never need to edit Python code to change a value. You can either:
 1. **Edit `config/scout_config.yaml` directly**, OR
@@ -73,9 +73,21 @@ python3 pi_scout_runner.py --source data/people_outdoor_walking.mp4 --tilt -30.0
 
 ---
 
-## 5. Live Output Formats
+## 5. Raspberry Pi CSI Camera (IMX219) Setup
 
-Outputs are saved in real-time to the `output/` directory:
-- **`output/survivors_live.json`**: Real-time JSON database of unique survivor GPS coordinates.
-- **`output/survivors_live.csv`**: Formatted CSV table for ground control & delivery drone handover.
-- **`output/scout_mission.mp4`**: Optional recorded video showing HUD telemetry and detection boxes.
+For full-FOV `1640x1232` capture (`62.2°` HFOV) without sensor cropping:
+- Install `sudo apt install -y python3-picamera2` and ensure your virtualenv uses `--system-site-packages` (handled by `setup_pi.sh`).
+- Verify `Picamera2` works inside your active environment:
+  ```bash
+  python3 -c "from picamera2 import Picamera2; p = Picamera2(); print(p.sensor_modes); p.close()"
+  ```
+- If `Picamera2` is unavailable, `ThreadedCamera` falls back to `rpicam-vid --codec mjpeg` automatically (stride-safe at `1640x1232`).
+
+---
+
+## 6. Live Output Formats
+
+Outputs are saved into a timestamped subfolder `output/YYYY-MM-DD_HH-MM-SS/`:
+- **`<timestamp>.json`**: Real-time JSON database of unique survivor GPS coordinates.
+- **`<timestamp>.csv`**: Formatted CSV table for ground control & delivery drone handover.
+- **`<timestamp>.mkv`**: Optional recorded video (MJPG in `.mkv`, with `.avi`/`.mp4` fallbacks) showing HUD telemetry and detection boxes.
