@@ -26,6 +26,8 @@ MSG_CMD = 1
 MSG_STATUS = 2
 MSG_LOG = 3
 MSG_ACK = 4
+MSG_KML_META = 5
+MSG_KML_CHUNK = 6
 
 # Target IDs
 TARGET_BRIDGE = 0
@@ -38,6 +40,10 @@ CMD_STOP_SCOUT = 2
 CMD_START_MISSION = 3
 CMD_STOP_MISSION = 4
 CMD_GET_STATUS = 5
+CMD_KML_UPLOAD = 6
+
+# Command flags
+FLAG_SCOUT_STANDBY = 0x01
 
 CMD_NAMES = {
     CMD_START_SCOUT: "START_SCOUT",
@@ -45,6 +51,7 @@ CMD_NAMES = {
     CMD_START_MISSION: "START_MISSION",
     CMD_STOP_MISSION: "STOP_MISSION",
     CMD_GET_STATUS: "GET_STATUS",
+    CMD_KML_UPLOAD: "KML_UPLOAD",
 }
 
 
@@ -144,4 +151,62 @@ def parse_log(body: bytes) -> Optional[Dict[str, Any]]:
     return {
         "target": body[0],
         "line": body[1:].decode("utf-8", errors="replace"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Additive extensions: command flags/args & zlib-compressed KML upload
+# ---------------------------------------------------------------------------
+
+def make_cmd_ex(cmd_id: int, seq: int, flags: int = 0, arg_text: str = "") -> bytes:
+    """Encode a ground-to-Pi command frame with optional flags and UTF-8 argument."""
+    arg_bytes = arg_text.encode("utf-8", errors="replace")[: MAX_BODY_SIZE - 1]
+    body = struct.pack("<B", cmd_id & 0xFF) + arg_bytes
+    return pack_frame(MSG_CMD, seq=seq, flags=flags, body=body)
+
+
+def parse_cmd_ex(body: bytes) -> Optional[Dict[str, Any]]:
+    """Decode MSG_CMD body into {'cmd_id': int, 'arg': str}."""
+    if not body:
+        return None
+    return {
+        "cmd_id": body[0],
+        "arg": body[1:].decode("utf-8", errors="replace").strip(),
+    }
+
+
+def make_kml_meta(filename: str, total_chunks: int, crc32: int, seq: int = 0) -> bytes:
+    """Encode MSG_KML_META header with chunk count, CRC32 of raw KML, and basename."""
+    name_bytes = filename.encode("utf-8", errors="replace")[: MAX_BODY_SIZE - 6]
+    body = struct.pack("<HI", total_chunks & 0xFFFF, crc32 & 0xFFFFFFFF) + name_bytes
+    return pack_frame(MSG_KML_META, seq=seq, flags=0, body=body)
+
+
+def parse_kml_meta(body: bytes) -> Optional[Dict[str, Any]]:
+    """Decode MSG_KML_META body."""
+    if len(body) < 7:
+        return None
+    total_chunks, crc32 = struct.unpack("<HI", body[:6])
+    filename = body[6:].decode("utf-8", errors="replace").strip("\x00 ")
+    if not filename:
+        return None
+    return {
+        "total_chunks": total_chunks,
+        "crc32": crc32,
+        "filename": filename,
+    }
+
+
+def make_kml_chunk(chunk_idx: int, data: bytes, seq: int = 0) -> bytes:
+    """Encode one compressed KML chunk; chunk_idx is stored in the 16-bit flags field."""
+    return pack_frame(MSG_KML_CHUNK, seq=seq, flags=chunk_idx & 0xFFFF, body=data[:MAX_BODY_SIZE])
+
+
+def parse_kml_chunk(frame: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Decode MSG_KML_CHUNK frame."""
+    if frame.get("type") != MSG_KML_CHUNK:
+        return None
+    return {
+        "chunk_idx": int(frame["flags"]),
+        "data": frame["body"],
     }

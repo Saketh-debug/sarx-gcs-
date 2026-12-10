@@ -17,11 +17,13 @@ from __future__ import annotations
 import argparse
 import os
 import queue
+import shlex
 import signal
 import subprocess
 import sys
 import threading
 import time
+import zlib
 from typing import Dict, Optional, Tuple
 
 os.environ.setdefault("MAVLINK20", "1")
@@ -44,6 +46,8 @@ class ManagedProcess:
         cwd: str,
         log_queue: "queue.Queue[Tuple[int, str]]",
         on_exit_cb,
+        use_tmux: bool = False,
+        tmux_session: str = "",
     ) -> None:
         self.name = name
         self.target_id = target_id
@@ -51,28 +55,57 @@ class ManagedProcess:
         self.cwd = cwd
         self._log_queue = log_queue
         self._on_exit_cb = on_exit_cb
+        self.use_tmux = use_tmux
+        self.tmux_session = tmux_session or name
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
         self.last_exit_code: Optional[int] = None
 
+    def _tmux_exists(self) -> bool:
+        res = subprocess.run(
+            ["tmux", "has-session", "-t", self.tmux_session],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return res.returncode == 0
+
     def is_running(self) -> bool:
+        if self.use_tmux:
+            return self._tmux_exists()
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
 
-    def start(self) -> Tuple[bool, str]:
+    def start(self, cmd_override: Optional[list[str]] = None) -> Tuple[bool, str]:
+        run_cmd = cmd_override if cmd_override is not None else self.cmd
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
+            if self.use_tmux:
+                if self._tmux_exists():
+                    return False, f"{self.name} already running in tmux '{self.tmux_session}'"
+            elif self._proc is not None and self._proc.poll() is None:
                 return False, f"{self.name} already running (pid={self._proc.pid})"
             if not os.path.isdir(self.cwd):
                 return False, f"Missing directory: {self.cwd}"
-            if not os.path.isfile(self.cmd[0]):
-                return False, f"Missing python executable: {self.cmd[0]}"
+            if not os.path.isfile(run_cmd[0]):
+                return False, f"Missing python executable: {run_cmd[0]}"
+
+            if self.use_tmux:
+                quoted = " ".join(shlex.quote(a) for a in run_cmd)
+                shell_cmd = f"cd {shlex.quote(self.cwd)} && {quoted}; exec bash"
+                res = subprocess.run(
+                    ["tmux", "new-session", "-d", "-s", self.tmux_session, shell_cmd],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode != 0:
+                    return False, f"tmux failed: {res.stderr.strip() or res.returncode}"
+                self.last_exit_code = None
+                return True, f"Started {self.name} in tmux '{self.tmux_session}'"
 
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
             try:
                 self._proc = subprocess.Popen(
-                    self.cmd,
+                    run_cmd,
                     cwd=self.cwd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -92,6 +125,26 @@ class ManagedProcess:
             return True, f"Started {self.name} (pid={proc.pid})"
 
     def stop(self) -> Tuple[bool, str]:
+        if self.use_tmux:
+            if not self._tmux_exists():
+                return False, f"{self.name} is not running"
+            subprocess.run(
+                ["tmux", "send-keys", "-t", self.tmux_session, "C-c"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                if not self._tmux_exists():
+                    return True, f"Stopped {self.name} (tmux '{self.tmux_session}')"
+                time.sleep(0.2)
+            subprocess.run(
+                ["tmux", "kill-session", "-t", self.tmux_session],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True, f"Killed tmux '{self.tmux_session}'"
+
         with self._lock:
             proc = self._proc
             if proc is None or proc.poll() is not None:
@@ -144,10 +197,65 @@ class ManagedProcess:
             self._on_exit_cb()
 
 
+class KmlReceiver:
+    """Reassembles zlib-compressed KML chunks into base_dir (overwriting same name)."""
+
+    def __init__(self, base_dir: str) -> None:
+        self.base_dir = base_dir
+        self._filename: Optional[str] = None
+        self._total: int = 0
+        self._crc: int = 0
+        self._chunks: Dict[int, bytes] = {}
+
+    def on_meta(self, meta: dict) -> Tuple[bool, str]:
+        name = os.path.basename(meta["filename"]).strip()
+        if not name or not name.lower().endswith(".kml"):
+            return False, f"Invalid KML filename: {meta['filename']}"
+        self._filename = name
+        self._total = int(meta["total_chunks"])
+        self._crc = int(meta["crc32"])
+        self._chunks = {}
+        return True, f"Ready for {name} ({self._total} chunks)"
+
+    def on_chunk(self, chunk: dict) -> Tuple[bool, bool, str]:
+        """Returns (done, ok, note)."""
+        if self._filename is None or self._total <= 0:
+            return False, False, "No active KML upload"
+        idx = int(chunk["chunk_idx"])
+        if idx < 0 or idx >= self._total:
+            return False, False, f"Chunk index {idx} out of range"
+        self._chunks[idx] = chunk["data"]
+        if len(self._chunks) < self._total:
+            return False, True, f"Chunk {idx + 1}/{self._total}"
+
+        compressed = b"".join(self._chunks[i] for i in range(self._total))
+        try:
+            raw = zlib.decompress(compressed)
+        except Exception as exc:
+            self._filename = None
+            return True, False, f"KML decompress failed: {exc}"
+
+        if (zlib.crc32(raw) & 0xFFFFFFFF) != self._crc:
+            self._filename = None
+            return True, False, "KML CRC mismatch"
+
+        os.makedirs(self.base_dir, exist_ok=True)
+        dest = os.path.join(self.base_dir, self._filename)
+        tmp = dest + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(raw)
+        os.replace(tmp, dest)
+        saved_name = self._filename
+        self._filename = None
+        return True, True, f"Saved {saved_name} ({len(raw)} bytes)"
+
+
 class PiCommandBridge:
-    def __init__(self, conn_str: str, base_dir: str) -> None:
+    def __init__(self, conn_str: str, base_dir: str, use_tmux: bool = False) -> None:
         self.conn_str = conn_str
         self.base_dir = os.path.abspath(os.path.expanduser(base_dir))
+        self.use_tmux = use_tmux
+        self.kml_rx = KmlReceiver(self.base_dir)
         self.master = mavutil.mavlink_connection(
             conn_str,
             source_system=1,
@@ -184,6 +292,8 @@ class PiCommandBridge:
             cwd=os.path.join(self.base_dir, "geotag_vid_detection"),
             log_queue=self._log_queue,
             on_exit_cb=self.send_status,
+            use_tmux=self.use_tmux,
+            tmux_session="video",
         )
         self.mission = ManagedProcess(
             name="saketh",
@@ -204,6 +314,8 @@ class PiCommandBridge:
             cwd=os.path.join(self.base_dir, "pi_scripts"),
             log_queue=self._log_queue,
             on_exit_cb=self.send_status,
+            use_tmux=self.use_tmux,
+            tmux_session="flight",
         )
 
     def _next_seq(self) -> int:
@@ -233,14 +345,51 @@ class PiCommandBridge:
         )
         self.send_tunnel(payload)
 
+    def _resolve_kml_path(self, kml_name: str) -> str:
+        clean = os.path.basename(kml_name.strip())
+        in_base = os.path.join(self.base_dir, clean)
+        if os.path.isfile(in_base):
+            return in_base
+        in_pi_scripts = os.path.join(self.base_dir, "pi_scripts", clean)
+        if os.path.isfile(in_pi_scripts):
+            return in_pi_scripts
+        return clean
+
     def _handle_tunnel(self, payload: bytes) -> None:
         frame = rc.unpack_frame(payload)
-        if not frame or frame["type"] != rc.MSG_CMD:
+        if not frame:
             return
-        cmd_id = rc.parse_cmd(frame["body"])
-        if cmd_id is None:
-            return
+        ftype = frame["type"]
         seq = frame["seq"]
+
+        if ftype == rc.MSG_KML_META:
+            meta = rc.parse_kml_meta(frame["body"])
+            if not meta:
+                self.send_tunnel(rc.make_ack(rc.CMD_KML_UPLOAD, seq, False, "Bad KML meta"))
+                return
+            ok, note = self.kml_rx.on_meta(meta)
+            print(f"[bridge] KML_META -> ok={ok}: {note}")
+            self.send_tunnel(rc.make_ack(rc.CMD_KML_UPLOAD, seq, ok, note))
+            return
+
+        if ftype == rc.MSG_KML_CHUNK:
+            chunk = rc.parse_kml_chunk(frame)
+            if not chunk:
+                return
+            done, ok, note = self.kml_rx.on_chunk(chunk)
+            if done or not ok:
+                print(f"[bridge] KML_CHUNK -> done={done} ok={ok}: {note}")
+            self.send_tunnel(rc.make_ack(rc.CMD_KML_UPLOAD, seq, ok, note))
+            return
+
+        if ftype != rc.MSG_CMD:
+            return
+        parsed = rc.parse_cmd_ex(frame["body"])
+        if parsed is None:
+            return
+        cmd_id = parsed["cmd_id"]
+        arg = parsed["arg"]
+        flags = frame["flags"]
 
         # Deduplicate retransmitted commands within 3 seconds
         now = time.time()
@@ -251,14 +400,23 @@ class PiCommandBridge:
         # Prune old keys
         self._recent_cmds = {k: t for k, t in self._recent_cmds.items() if now - t < 10.0}
 
-        print(f"[bridge] Received {rc.CMD_NAMES.get(cmd_id, cmd_id)} (seq={seq})")
+        print(f"[bridge] Received {rc.CMD_NAMES.get(cmd_id, cmd_id)} (seq={seq}, flags={flags}, arg={arg!r})")
 
         if cmd_id == rc.CMD_START_SCOUT:
-            ok, note = self.scout.start()
+            cmd = list(self.scout.cmd)
+            if flags & rc.FLAG_SCOUT_STANDBY:
+                cmd.append("--standby")
+            ok, note = self.scout.start(cmd_override=cmd)
         elif cmd_id == rc.CMD_STOP_SCOUT:
             ok, note = self.scout.stop()
         elif cmd_id == rc.CMD_START_MISSION:
-            ok, note = self.mission.start()
+            cmd = list(self.mission.cmd)
+            if arg:
+                kml_path = self._resolve_kml_path(arg)
+                if "--kml" in cmd:
+                    idx = cmd.index("--kml")
+                    cmd[idx + 1] = kml_path
+            ok, note = self.mission.start(cmd_override=cmd)
         elif cmd_id == rc.CMD_STOP_MISSION:
             ok, note = self.mission.stop()
         elif cmd_id == rc.CMD_GET_STATUS:
@@ -331,8 +489,13 @@ def main() -> None:
         default=default_base,
         help=f"Repo root on the Pi (default: {default_base})",
     )
+    parser.add_argument(
+        "--tmux",
+        action="store_true",
+        help="Launch scout ('video') and mission ('flight') inside tmux sessions",
+    )
     args = parser.parse_args()
-    PiCommandBridge(args.conn, args.base_dir).run()
+    PiCommandBridge(args.conn, args.base_dir, use_tmux=args.tmux).run()
 
 
 if __name__ == "__main__":

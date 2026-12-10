@@ -1,2 +1,31 @@
-__pycache__/
-common/__pycache__/
+# Python bytecode and caches
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments & Node dependencies
+.venv/
+venv/
+ENV/
+env/
+drone_env/
+node_modules/
+
+# Compiled / library files
+*.so
+*.dll
+*.dylib
+*.pyd
+*.lib
+*.a
+*.o
+*.egg-info/
+build/
+dist/
+
+# Output folders & logs
+output/
+**/output/
+*.log
+*.tmp

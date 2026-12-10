@@ -2,7 +2,15 @@
 __pycache__/
 *.py[cod]
 *$py.class
+# Compiled / library files
 *.so
+*.dll
+*.dylib
+*.pyd
+*.lib
+*.a
+*.o
+*.egg-info/
 .pytest_cache/
 
 # Virtual environments
@@ -17,11 +25,9 @@ Thumbs.db
 desktop.ini
 
 # Output directories & dynamic test recordings
-output/*.mp4
-output/*.jpg
-output/*.png
-output/*.tmp
+output/
 tools/output/
+*.log
 
 # Heavy video datasets (large files shouldn't bloat git)
 data/*.mp4
