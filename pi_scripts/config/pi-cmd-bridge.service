@@ -20,9 +20,9 @@ Wants=mavlink-router.service
 [Service]
 Type=simple
 # Adjust User and paths if your Pi username or repo folder differs:
-User=pi
-WorkingDirectory=/home/pi/Desktop/sgc/pi_scripts
-ExecStart=/home/pi/Desktop/sgc/.venv/bin/python /home/pi/Desktop/sgc/pi_scripts/pi_cmd_bridge.py --conn udpin:127.0.0.1:14553 --base-dir /home/pi/Desktop/sgc
+User=sarx
+WorkingDirectory=/home/sarx/Desktop/sgc/pi_scripts
+ExecStart=/home/sarx/Desktop/sgc/.venv/bin/python /home/sarx/Desktop/sgc/pi_scripts/pi_cmd_bridge.py --conn udpin:127.0.0.1:14553 --base-dir /home/sarx/Desktop/sgc
 Restart=on-failure
 RestartSec=3
 

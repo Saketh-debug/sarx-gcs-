@@ -255,7 +255,7 @@ class PiCommandBridge:
         self.conn_str = conn_str
         self.base_dir = os.path.abspath(os.path.expanduser(base_dir))
         self.use_tmux = use_tmux
-        self.kml_rx = KmlReceiver(self.base_dir)
+        self.kml_rx = KmlReceiver(os.path.join(self.base_dir, "pi_scripts"))
         self.master = mavutil.mavlink_connection(
             conn_str,
             source_system=1,
