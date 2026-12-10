@@ -9,6 +9,7 @@ streaming their live console output back over MAVLink 2 TUNNEL frames.
 
 from __future__ import annotations
 
+import math
 import os
 import queue
 import socket
@@ -25,6 +26,16 @@ from pymavlink.dialects.v20 import ardupilotmega as mavlink2
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common"))
 import remote_cmd_codec as rc  # noqa: E402
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in meters between two lat/lon points."""
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
 class SerialMavlinkBridge:
@@ -51,6 +62,18 @@ class SerialMavlinkBridge:
         self._mav_rx = mavlink2.MAVLink(None)
         self._seq = 0
         self._pending_acks: Dict[int, threading.Event] = {}
+        self._home_lat: Optional[float] = None
+        self._home_lon: Optional[float] = None
+        self._cur_lat: Optional[float] = None
+        self._cur_lon: Optional[float] = None
+        self._tlm: Dict[str, Optional[float]] = {
+            "alt": None,
+            "groundspeed": None,
+            "dist_wp": None,
+            "yaw": None,
+            "vspeed": None,
+            "dist_mav": None,
+        }
 
     def start(self) -> None:
         self._ser = serial.Serial(self.port, self.baud, timeout=0.05)
@@ -140,6 +163,57 @@ class SerialMavlinkBridge:
                 self._on_event({"kind": "fc_hb", "ts": time.time()})
             return
 
+        if mtype == "GLOBAL_POSITION_INT":
+            self._tlm["alt"] = msg.relative_alt / 1000.0
+            self._cur_lat = msg.lat / 1e7
+            self._cur_lon = msg.lon / 1e7
+            if self._home_lat is not None and self._home_lon is not None:
+                self._tlm["dist_mav"] = _haversine_m(
+                    self._home_lat, self._home_lon, self._cur_lat, self._cur_lon
+                )
+            self._on_event({"kind": "tlm", "data": dict(self._tlm)})
+            return
+
+        if mtype == "HOME_POSITION":
+            self._home_lat = msg.latitude / 1e7
+            self._home_lon = msg.longitude / 1e7
+            if self._cur_lat is not None and self._cur_lon is not None:
+                self._tlm["dist_mav"] = _haversine_m(
+                    self._home_lat, self._home_lon, self._cur_lat, self._cur_lon
+                )
+                self._on_event({"kind": "tlm", "data": dict(self._tlm)})
+            return
+
+        if mtype == "VFR_HUD":
+            self._tlm["groundspeed"] = float(msg.groundspeed)
+            self._tlm["vspeed"] = float(msg.climb)
+            if self._tlm["alt"] is None:
+                self._tlm["alt"] = float(msg.alt)
+            if self._tlm["yaw"] is None:
+                self._tlm["yaw"] = float(msg.heading) % 360.0
+            self._on_event({"kind": "tlm", "data": dict(self._tlm)})
+            return
+
+        if mtype == "ATTITUDE":
+            self._tlm["yaw"] = math.degrees(msg.yaw) % 360.0
+            self._on_event({"kind": "tlm", "data": dict(self._tlm)})
+            return
+
+        if mtype == "NAV_CONTROLLER_OUTPUT":
+            self._tlm["dist_wp"] = float(msg.wp_dist)
+            self._on_event({"kind": "tlm", "data": dict(self._tlm)})
+            return
+
+        if mtype == "STATUSTEXT":
+            raw_text = msg.text
+            if isinstance(raw_text, bytes):
+                raw_text = raw_text.decode("utf-8", errors="replace")
+            clean_text = str(raw_text).rstrip("\x00").strip()
+            if clean_text:
+                ts_str = time.strftime("%d-%m-%Y %H:%M:%S")
+                self._on_event({"kind": "statustext", "text": f"{ts_str} : {clean_text}"})
+            return
+
         if mtype == "TUNNEL" and msg.payload_type == rc.TUNNEL_PAYLOAD_TYPE:
             payload = bytes(msg.payload[: msg.payload_length])
             frame = rc.unpack_frame(payload)
@@ -208,8 +282,8 @@ class GroundLauncherApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("SARX Drone — Ground Station Launcher")
-        self.root.geometry("820x580")
-        self.root.minsize(700, 480)
+        self.root.geometry("1120x760")
+        self.root.minsize(900, 620)
 
         self.bridge: Optional[SerialMavlinkBridge] = None
         self.events: "queue.Queue[Dict[str, Any]]" = queue.Queue()
@@ -222,7 +296,7 @@ class GroundLauncherApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self) -> None:
-        pad = {"padx": 8, "pady": 6}
+        pad = {"padx": 8, "pady": 4}
 
         # --- Connection bar ---
         conn_frame = ttk.LabelFrame(self.root, text="Ground ESP32 Connection (DroneBridge)")
@@ -251,16 +325,40 @@ class GroundLauncherApp:
         link_frame.pack(fill="x", padx=10, pady=(0, 4))
 
         self.fc_lbl = ttk.Label(link_frame, text="Pixhawk: Disconnected", foreground="gray")
-        self.fc_lbl.pack(side="left", padx=(0, 20))
+        self.fc_lbl.pack(side="left", padx=(0, 16))
 
         self.pi_lbl = ttk.Label(link_frame, text="Pi Bridge (192): Offline", foreground="gray")
-        self.pi_lbl.pack(side="left", padx=(0, 20))
+        self.pi_lbl.pack(side="left", padx=(0, 16))
+
+        self.bridge_note_lbl = ttk.Label(link_frame, text="", foreground="#333333")
+        self.bridge_note_lbl.pack(side="left", padx=(0, 16))
 
         ttk.Label(
             link_frame,
             text="Mission Planner: Connect via UDP -> 14550",
             foreground="#555555",
         ).pack(side="right")
+
+        # --- Mission Planner Telemetry Strip ---
+        tlm_frame = ttk.LabelFrame(self.root, text="Telemetry")
+        tlm_frame.pack(fill="x", **pad)
+        self._tlm_labels: Dict[str, ttk.Label] = {}
+        tlm_specs = [
+            ("alt", "Altitude (m)"),
+            ("groundspeed", "GroundSpeed (m/s)"),
+            ("dist_wp", "Dist to WP (m)"),
+            ("yaw", "Yaw (deg)"),
+            ("vspeed", "Vertical Speed (m/s)"),
+            ("dist_mav", "DisttoMAV (m)"),
+        ]
+        for idx, (key, title) in enumerate(tlm_specs):
+            tlm_frame.columnconfigure(idx, weight=1)
+            cell = ttk.Frame(tlm_frame)
+            cell.grid(row=0, column=idx, sticky="nsew", padx=6, pady=4)
+            ttk.Label(cell, text=title, font=("Segoe UI", 8), foreground="#555555").pack()
+            val_lbl = ttk.Label(cell, text="--", font=("Segoe UI", 13, "bold"))
+            val_lbl.pack()
+            self._tlm_labels[key] = val_lbl
 
         # --- Two script control cards ---
         ctrl_frame = ttk.Frame(self.root)
@@ -273,10 +371,10 @@ class GroundLauncherApp:
         scout_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
 
         self.scout_status_lbl = ttk.Label(scout_card, text="Status: UNKNOWN", font=("Segoe UI", 10, "bold"))
-        self.scout_status_lbl.pack(anchor="w", padx=10, pady=(6, 4))
+        self.scout_status_lbl.pack(anchor="w", padx=10, pady=(4, 4))
 
         scout_btns = ttk.Frame(scout_card)
-        scout_btns.pack(fill="x", padx=10, pady=(0, 8))
+        scout_btns.pack(fill="x", padx=10, pady=(0, 6))
         self.start_scout_btn = ttk.Button(
             scout_btns, text="Start Vision", command=lambda: self._send_cmd(rc.CMD_START_SCOUT)
         )
@@ -291,10 +389,10 @@ class GroundLauncherApp:
         mission_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
 
         self.mission_status_lbl = ttk.Label(mission_card, text="Status: UNKNOWN", font=("Segoe UI", 10, "bold"))
-        self.mission_status_lbl.pack(anchor="w", padx=10, pady=(6, 4))
+        self.mission_status_lbl.pack(anchor="w", padx=10, pady=(4, 4))
 
         mission_btns = ttk.Frame(mission_card)
-        mission_btns.pack(fill="x", padx=10, pady=(0, 8))
+        mission_btns.pack(fill="x", padx=10, pady=(0, 6))
         self.start_mission_btn = ttk.Button(
             mission_btns, text="Start Mission", command=lambda: self._send_cmd(rc.CMD_START_MISSION)
         )
@@ -304,21 +402,55 @@ class GroundLauncherApp:
         )
         self.stop_mission_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
 
-        # --- Output / status console ---
-        log_frame = ttk.LabelFrame(self.root, text="Live Pi Output & Status")
-        log_frame.pack(fill="both", expand=True, **pad)
+        # --- Two separate terminal outputs (side by side) ---
+        terms_frame = ttk.Frame(self.root)
+        terms_frame.pack(fill="both", expand=True, **pad)
+        terms_frame.columnconfigure(0, weight=1)
+        terms_frame.columnconfigure(1, weight=1)
+        terms_frame.rowconfigure(0, weight=1)
 
-        self.log_text = scrolledtext.ScrolledText(
-            log_frame, wrap="word", font=("Consolas", 9), state="disabled", bg="#111418", fg="#e6edf3"
+        scout_log_frame = ttk.LabelFrame(terms_frame, text="Vision Detection Output (pi_scout_runner.py)")
+        scout_log_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+        self.scout_log_text = scrolledtext.ScrolledText(
+            scout_log_frame, wrap="word", font=("Consolas", 9), height=12,
+            state="disabled", bg="#111418", fg="#e6edf3",
         )
-        self.log_text.pack(fill="both", expand=True, padx=6, pady=(6, 2))
+        self.scout_log_text.pack(fill="both", expand=True, padx=6, pady=(6, 4))
+        ttk.Button(
+            scout_log_frame, text="Clear Vision",
+            command=lambda: self._clear_widget(self.scout_log_text),
+        ).pack(anchor="e", padx=6, pady=(0, 4))
 
-        log_bar = ttk.Frame(log_frame)
-        log_bar.pack(fill="x", padx=6, pady=(0, 6))
-        ttk.Button(log_bar, text="Clear Log", command=self._clear_log).pack(side="right")
-        ttk.Button(log_bar, text="Refresh Status", command=lambda: self._send_cmd(rc.CMD_GET_STATUS)).pack(
-            side="right", padx=(0, 6)
+        mission_log_frame = ttk.LabelFrame(terms_frame, text="Person-Detect Mission Output (saketh.py)")
+        mission_log_frame.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+        self.mission_log_text = scrolledtext.ScrolledText(
+            mission_log_frame, wrap="word", font=("Consolas", 9), height=12,
+            state="disabled", bg="#111418", fg="#e6edf3",
         )
+        self.mission_log_text.pack(fill="both", expand=True, padx=6, pady=(6, 4))
+        mission_log_bar = ttk.Frame(mission_log_frame)
+        mission_log_bar.pack(fill="x", padx=6, pady=(0, 4))
+        ttk.Button(
+            mission_log_bar, text="Clear Mission",
+            command=lambda: self._clear_widget(self.mission_log_text),
+        ).pack(side="right")
+        ttk.Button(
+            mission_log_bar, text="Refresh Status",
+            command=lambda: self._send_cmd(rc.CMD_GET_STATUS),
+        ).pack(side="right", padx=(0, 6))
+
+        # --- Mission Planner Messages panel (STATUSTEXT) ---
+        msg_frame = ttk.LabelFrame(self.root, text="Messages (Pixhawk STATUSTEXT)")
+        msg_frame.pack(fill="both", expand=False, **pad)
+        self.msg_text = scrolledtext.ScrolledText(
+            msg_frame, wrap="word", font=("Consolas", 9), height=7,
+            state="disabled", bg="#161b22", fg="#f0f6fc",
+        )
+        self.msg_text.pack(fill="both", expand=True, padx=6, pady=(6, 4))
+        ttk.Button(
+            msg_frame, text="Clear Messages",
+            command=lambda: self._clear_widget(self.msg_text),
+        ).pack(anchor="e", padx=6, pady=(0, 4))
 
         self._set_controls_enabled(False)
 
@@ -378,19 +510,31 @@ class GroundLauncherApp:
     def _send_cmd(self, cmd_id: int) -> None:
         if not self.bridge:
             return
-        self._append_log(f"[GROUND] Sending {rc.CMD_NAMES.get(cmd_id, cmd_id)}...")
+        self._set_note(f"Sending {rc.CMD_NAMES.get(cmd_id, cmd_id)}...")
         self.bridge.send_command(cmd_id)
 
-    def _append_log(self, line: str) -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", line + "\n")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
+    def _set_note(self, text: str) -> None:
+        self.bridge_note_lbl.configure(text=text)
 
-    def _clear_log(self) -> None:
-        self.log_text.configure(state="normal")
-        self.log_text.delete("1.0", "end")
-        self.log_text.configure(state="disabled")
+    @staticmethod
+    def _append_widget(widget: scrolledtext.ScrolledText, line: str, top: bool = False) -> None:
+        widget.configure(state="normal")
+        if top:
+            widget.insert("1.0", line + "\n")
+            widget.see("1.0")
+        else:
+            widget.insert("end", line + "\n")
+            widget.see("end")
+        widget.configure(state="disabled")
+
+    @staticmethod
+    def _clear_widget(widget: scrolledtext.ScrolledText) -> None:
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.configure(state="disabled")
+
+    def _append_log(self, line: str) -> None:
+        self._set_note(line)
 
     def _poll_events(self) -> None:
         while True:
@@ -404,6 +548,22 @@ class GroundLauncherApp:
                 self._last_pi_hb = ev["ts"]
             elif kind == "fc_hb":
                 self._last_fc_hb = ev["ts"]
+            elif kind == "tlm":
+                tlm = ev["data"]
+                for key, fmt in (
+                    ("alt", "{:.1f}"),
+                    ("groundspeed", "{:.1f}"),
+                    ("dist_wp", "{:.1f}"),
+                    ("yaw", "{:.0f}"),
+                    ("vspeed", "{:+.1f}"),
+                    ("dist_mav", "{:.1f}"),
+                ):
+                    val = tlm.get(key)
+                    self._tlm_labels[key].configure(
+                        text="--" if val is None else fmt.format(val)
+                    )
+            elif kind == "statustext":
+                self._append_widget(self.msg_text, ev["text"], top=True)
             elif kind == "status":
                 st = ev["data"]
                 s_txt = "RUNNING" if st["scout_running"] else (
@@ -422,14 +582,18 @@ class GroundLauncherApp:
                 )
             elif kind == "log":
                 d = ev["data"]
-                prefix = "[SCOUT]" if d["target"] == rc.TARGET_SCOUT else "[MISSION]"
-                self._append_log(f"{prefix} {d['line']}")
+                target_widget = (
+                    self.scout_log_text
+                    if d["target"] == rc.TARGET_SCOUT
+                    else self.mission_log_text
+                )
+                self._append_widget(target_widget, d["line"])
             elif kind == "ack":
                 d = ev["data"]
                 tag = "OK" if d["ok"] else "ERR"
-                self._append_log(f"[BRIDGE {tag}] {d['note']}")
+                self._set_note(f"[Bridge {tag}] {d['note']}")
             elif kind in ("error", "info"):
-                self._append_log(f"[GROUND] {ev['text']}")
+                self._set_note(ev["text"])
 
         now = time.time()
         if self.bridge is None:
