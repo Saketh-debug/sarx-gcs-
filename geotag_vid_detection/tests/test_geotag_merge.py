@@ -74,7 +74,27 @@ class TestGeotagMerge(unittest.TestCase):
         })
         self.assertEqual(p_auto._anchor_mode, "center")
 
-    def test_mavlink_rangefinder_priority_and_staleness(self):
+    def test_tracker_does_not_emit_missed_frames(self):
+        from src.tracking.tracker import MultiObjectTracker
+        tracker = MultiObjectTracker(iou_threshold=0.25, max_missed_frames=5, min_hits_to_confirm=2)
+        det = Detection(
+            bbox=BoundingBox(xmin=100, ymin=100, xmax=140, ymax=200, confidence=0.8),
+            frame_idx=1,
+            timestamp=0.1,
+        )
+        self.assertEqual(tracker.update([det], frame_idx=1), [])
+        confirmed = tracker.update([det], frame_idx=2)
+        self.assertEqual(len(confirmed), 1)
+        tid = confirmed[0].track_id
+        # Missed frame: must not emit stale track, but keep it alive for re-matching
+        self.assertEqual(tracker.update([], frame_idx=3), [])
+        self.assertIn(tid, tracker.active_tracks)
+        # Re-detected before max_missed_frames: resumes same track_id
+        resumed = tracker.update([det], frame_idx=4)
+        self.assertEqual(len(resumed), 1)
+        self.assertEqual(resumed[0].track_id, tid)
+
+    def test_mavlink_relative_alt_and_staleness(self):
         reader = PixhawkMavlinkReader(
             default_altitude_m=20.0,
             origin_lat=17.0,
@@ -90,8 +110,6 @@ class TestGeotagMerge(unittest.TestCase):
             reader._position_time = now_mono
             reader._gps_fix_type = 3
             reader._gps_fix_time = now_mono
-            reader._rangefinder_m = 18.4
-            reader._rangefinder_time = now_mono
             reader._roll_deg = 1.0
             reader._pitch_deg = -2.0
             reader._yaw_deg = 90.0
@@ -99,8 +117,8 @@ class TestGeotagMerge(unittest.TestCase):
 
             snap = reader._build_snapshot(time.time(), now_mono=now_mono)
             self.assertFalse(snap.using_defaults)
-            self.assertEqual(snap.altitude_source, "rangefinder")
-            self.assertAlmostEqual(snap.altitude_agl, 18.4)
+            self.assertEqual(snap.altitude_source, "relative_alt")
+            self.assertAlmostEqual(snap.altitude_agl, 25.0)
             self.assertAlmostEqual(snap.latitude, 17.385)
 
             # Reject GPS if fix_type < 3
@@ -127,6 +145,8 @@ class TestGeotagMerge(unittest.TestCase):
             roll_deg=0.0,
             using_defaults=True,
             altitude_source="default",
+            gps_timestamp_utc="2026-12-07T00:00:00.000+00:00",
+            attitude_timestamp_utc="2026-12-07T00:00:00.010+00:00",
         )
         gt = Geotag(
             latitude=17.385,
@@ -145,6 +165,9 @@ class TestGeotagMerge(unittest.TestCase):
         self.assertEqual(s1_dup.detection_count, 1)
         self.assertTrue(s1.using_defaults)
         self.assertEqual(len(s1.detection_records), 1)
+        # Next frame appends in chronological order
+        table.process_geotag(gt, 1.1, track_id=1, track_length=3, frame_idx=11, telemetry=telem)
+        self.assertEqual([r["frame_id"] for r in s1.detection_records], [10, 11])
 
     def test_param_logger_writes_json_on_close(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -158,15 +181,30 @@ class TestGeotagMerge(unittest.TestCase):
                 pitch_deg=-1.0,
                 roll_deg=2.0,
                 using_defaults=False,
-                altitude_source="rangefinder",
+                altitude_source="relative_alt",
+                gps_timestamp_utc="2026-12-07T00:00:00.000+00:00",
+                attitude_timestamp_utc="2026-12-07T00:00:00.010+00:00",
             )
-            logger.log(snap, frame_id=1, image_timestamp_utc="2026-12-07T00:00:00.000+00:00")
+            logger.log(snap)
             logger.close()
 
-            for name in ("altitude", "yaw", "roll", "pitch", "gps"):
-                data = json.loads((Path(tmpdir) / f"{name}.json").read_text(encoding="utf-8"))
-                self.assertEqual(len(data), 1)
-                self.assertEqual(data[0]["frame_id"], 1)
+            for name in ("altitude", "attitude", "gps"):
+                lines = (Path(tmpdir) / f"{name}.jsonl").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines), 1)
+                row = json.loads(lines[0])
+                self.assertNotIn("frame_id", row)
+                self.assertNotIn("time_boot_ms", row)
+                self.assertNotIn("timestamp_utc", row)
+                self.assertNotIn("gps_fix_type", row)
+                self.assertIn("using_defaults", row)
+            att_row = json.loads((Path(tmpdir) / "attitude.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(att_row["attitude_timestamp_utc"], "00:00:00.010 UTC")
+            self.assertAlmostEqual(att_row["roll_deg"], 2.0)
+            self.assertAlmostEqual(att_row["pitch_deg"], -1.0)
+            self.assertAlmostEqual(att_row["yaw_deg"], 45.0)
+            alt_row = json.loads((Path(tmpdir) / "altitude.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(alt_row["gps_timestamp_utc"], "00:00:00.000 UTC")
+            self.assertNotIn("rangefinder_timestamp_utc", alt_row)
 
     def test_auto_detector_falls_back_to_onnx_when_ncnn_missing(self):
         pipeline = PiScoutPipeline({

@@ -3,8 +3,24 @@ Core Data Types for Drone Geotagging Pipeline
 """
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Optional, List, Tuple, Dict, Any
 import numpy as np
+
+
+def format_human_utc(ts: Optional[str]) -> Optional[str]:
+    """Converts an ISO-8601 UTC timestamp to 'HH:MM:SS.mmm UTC'."""
+    if not ts:
+        return ts
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt.strftime("%H:%M:%S.%f")[:-3] + " UTC"
+    except ValueError:
+        return ts
 
 
 @dataclass
@@ -20,13 +36,10 @@ class Telemetry:
     altitude_msl: Optional[float] = None # Altitude above mean sea level if available
     ground_speed: Optional[float] = None # Drone speed in m/s
     using_defaults: bool = False        # True if any required field fell back to configured default
-    altitude_source: str = "default"    # "rangefinder", "relative_alt", or "default"
+    altitude_source: str = "default"    # "relative_alt" or "default"
     gps_fix_type: Optional[int] = None
     gps_timestamp_utc: Optional[str] = None
     attitude_timestamp_utc: Optional[str] = None
-    rangefinder_timestamp_utc: Optional[str] = None
-    gps_time_boot_ms: Optional[int] = None
-    attitude_time_boot_ms: Optional[int] = None
 
 
 @dataclass

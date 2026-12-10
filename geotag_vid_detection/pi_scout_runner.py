@@ -508,7 +508,7 @@ class PiScoutPipeline:
                         )
 
                     if self.param_logger is not None:
-                        self.param_logger.log(telem, frame_count, frame_timestamp_utc)
+                        self.param_logger.log(telem)
 
                     # 3. Detect Persons
                     detections = self.detector.detect(frame, frame_idx=frame_count, timestamp=timestamp)
@@ -622,8 +622,6 @@ class PiScoutPipeline:
                 "first_seen": round(s.first_detected_ts, 2),
                 "last_seen": round(s.last_detected_ts, 2),
                 "using_defaults": s.using_defaults,
-                "image_timestamp_utc": s.image_timestamp_utc,
-                "gps_timestamp_utc": s.gps_timestamp_utc,
                 "detections": s.detection_records,
             }
             for s in survivors
@@ -638,7 +636,7 @@ class PiScoutPipeline:
             writer = csv.writer(f)
             writer.writerow([
                 "id", "latitude", "longitude", "confidence", "detections",
-                "first_seen", "last_seen", "using_defaults", "image_timestamp_utc", "gps_timestamp_utc",
+                "first_seen", "last_seen", "using_defaults",
             ])
             for s in survivors:
                 writer.writerow([
@@ -650,8 +648,6 @@ class PiScoutPipeline:
                     f"{s.first_detected_ts:.2f}",
                     f"{s.last_detected_ts:.2f}",
                     s.using_defaults,
-                    s.image_timestamp_utc or "",
-                    s.gps_timestamp_utc or "",
                 ])
         os.replace(temp_csv, self.live_csv_path)
 

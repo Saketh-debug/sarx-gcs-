@@ -6,7 +6,7 @@ Guarantees zero duplicate flags across multiple flight passes.
 import json
 import math
 from typing import List, Dict, Optional, Tuple, Any
-from ..core.types import Geotag, SurvivorTarget, Detection, Telemetry
+from ..core.types import Geotag, SurvivorTarget, Detection, Telemetry, format_human_utc
 from ..geometry.raycast import latlon_to_metric_offsets, metric_offsets_to_latlon
 
 
@@ -177,7 +177,7 @@ class GlobalSurvivorTable:
             return None
         rec: Dict[str, Any] = {
             "frame_id": frame_idx,
-            "image_timestamp_utc": image_timestamp_utc,
+            "image_timestamp_utc": format_human_utc(image_timestamp_utc),
             "predicted_human_lat_deg": geotag.latitude,
             "predicted_human_lon_deg": geotag.longitude,
             "grazing_angle_deg": geotag.ray_grazing_angle_deg,
@@ -185,12 +185,15 @@ class GlobalSurvivorTable:
             "confidence": detection_confidence if detection_confidence is not None else geotag.confidence,
         }
         if telemetry is not None:
+            gps_ts = format_human_utc(telemetry.gps_timestamp_utc)
             rec.update({
-                "gps_timestamp_utc": telemetry.gps_timestamp_utc,
+                "gps_timestamp_utc": gps_ts,
                 "drone_lat_deg": telemetry.latitude,
                 "drone_lon_deg": telemetry.longitude,
+                "altitude_timestamp_utc": gps_ts if telemetry.altitude_source == "relative_alt" else None,
                 "altitude_agl_m": telemetry.altitude_agl,
                 "altitude_source": telemetry.altitude_source,
+                "attitude_timestamp_utc": format_human_utc(telemetry.attitude_timestamp_utc),
                 "roll_deg": telemetry.roll_deg,
                 "pitch_deg": telemetry.pitch_deg,
                 "yaw_deg": telemetry.yaw_deg,
@@ -232,7 +235,7 @@ class GlobalSurvivorTable:
             detection_confidence=detection_confidence,
         )
         if record is not None:
-            survivor.detection_records.insert(0, record)
+            survivor.detection_records.append(record)
 
         # Weight proportional to confidence squared (grazing angle geometry)
         weight = max(0.01, float(geotag.confidence)**2)

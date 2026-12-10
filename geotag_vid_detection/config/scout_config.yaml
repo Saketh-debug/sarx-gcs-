@@ -29,7 +29,6 @@ connection:
     attitude: 20
     global_position_int: 10
     gps_raw_int: 5
-    distance_sensor: 10
   
   # Fallback to simulated telemetry if no flight controller is physically connected (bench testing)
   fallback_if_unconnected: true
@@ -61,13 +60,13 @@ camera:
   #  -30.0 = 30° tilted down below horizon (standard scout angle)
   #  -45.0 = 45° oblique
   #  -90.0 = nadir (pointing straight down)
-  mount_pitch_deg: -30.0
+  mount_pitch_deg: -90.0
   mount_roll_deg: 0.0
   mount_yaw_deg: 0.0
   
   # Lens Horizontal Field of View (HFOV) in degrees (used when calibration_file is null)
   # Standard Raspberry Pi Camera v2 (IMX219) is 62.2°; wide-angle IMX219 lens is ~108.3°-120.0°
-  hfov_deg: 62.2
+  hfov_deg: 108.3
 
   # Optional YAML calibration file containing K (3x3 camera matrix) and D (distortion coeffs)
   calibration_file: null
@@ -120,7 +119,7 @@ geotagging:
   max_usable_range_m: 75.0
 
   # Minimum ray grazing angle in degrees (rejects shallow horizon-edge rays with high GPS error)
-  min_grazing_angle_deg: 20.0
+  min_grazing_angle_deg: 45.0
 
   # Skip geotagging updates when drone is banking/pitching steeply during turns
   max_bank_deg: 20.0

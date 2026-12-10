@@ -152,11 +152,12 @@ class MultiObjectTracker:
         for tid in to_delete:
             del self.active_tracks[tid]
 
-        # Filter confirmed tracks
+        # Filter confirmed tracks (only emit tracks matched in the current frame)
         confirmed = []
         for track in self.active_tracks.values():
             if track.total_frames >= self.min_hits_to_confirm:
                 track.is_confirmed = True
-                confirmed.append(track)
+                if track.missed_frames == 0:
+                    confirmed.append(track)
 
         return confirmed

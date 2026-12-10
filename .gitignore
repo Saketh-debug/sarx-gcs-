@@ -29,3 +29,5 @@ output/
 **/output/
 *.log
 *.tmp
+geotag_vid_detection/output/
+.DS_Store

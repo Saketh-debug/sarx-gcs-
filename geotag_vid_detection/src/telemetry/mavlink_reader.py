@@ -15,12 +15,10 @@ from ..core.types import Telemetry
 from .base import BaseTelemetryReader
 
 
-MAV_SENSOR_ROTATION_PITCH_270 = 25
 DEFAULT_STREAM_RATES_HZ = {
     "attitude": 20.0,
     "global_position_int": 10.0,
     "gps_raw_int": 5.0,
-    "distance_sensor": 10.0,
 }
 
 
@@ -105,13 +103,8 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
         self._position_time: Optional[float] = None
         self._attitude_time: Optional[float] = None
         self._gps_fix_time: Optional[float] = None
-        self._rangefinder_m: Optional[float] = None
-        self._rangefinder_time: Optional[float] = None
         self._gps_utc_timestamp: Optional[str] = None
         self._attitude_utc_timestamp: Optional[str] = None
-        self._rangefinder_utc_timestamp: Optional[str] = None
-        self._gps_time_boot_ms: Optional[int] = None
-        self._attitude_time_boot_ms: Optional[int] = None
         self._defaulted_fields: set = set()
 
     def start(self):
@@ -198,7 +191,6 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                     mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE: self.stream_rates_hz.get("attitude", float(self.stream_rate_hz)),
                     mavutil.mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT: self.stream_rates_hz.get("global_position_int", float(self.stream_rate_hz)),
                     mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT: self.stream_rates_hz.get("gps_raw_int", 5.0),
-                    mavutil.mavlink.MAVLINK_MSG_ID_DISTANCE_SENSOR: self.stream_rates_hz.get("distance_sensor", 10.0),
                 }
                 for msg_id, freq in streams.items():
                     if freq <= 0:
@@ -292,35 +284,21 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
         if pos_fresh and fix_valid:
             lat, lon = self._lat, self._lon
             gps_ts = self._gps_utc_timestamp
-            gps_boot_ms = self._gps_time_boot_ms
             self._defaulted_fields.discard("gps")
         else:
             lat, lon = self.origin_lat, self.origin_lon
             gps_ts = None
-            gps_boot_ms = None
             using_defaults = True
             if "gps" not in self._defaulted_fields:
                 self._defaulted_fields.add("gps")
 
-        rf_fresh = (
-            self._is_fresh(self._rangefinder_time, now_mono)
-            and self._rangefinder_m is not None
-            and self._rangefinder_m > 0
-        )
-        if rf_fresh and self._rangefinder_m is not None:
-            agl_m = self._rangefinder_m
-            altitude_source = "rangefinder"
-            rf_ts = self._rangefinder_utc_timestamp
-            self._defaulted_fields.discard("agl_m")
-        elif pos_fresh:
+        if pos_fresh:
             agl_m = max(0.0, self._relative_alt)
             altitude_source = "relative_alt"
-            rf_ts = None
             self._defaulted_fields.discard("agl_m")
         else:
             agl_m = self.default_altitude_m
             altitude_source = "default"
-            rf_ts = None
             using_defaults = True
 
         if self._is_fresh(self._attitude_time, now_mono):
@@ -328,12 +306,10 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
             pitch_deg = self._pitch_deg
             yaw_deg = self._yaw_deg
             att_ts = self._attitude_utc_timestamp
-            att_boot_ms = self._attitude_time_boot_ms
             self._defaulted_fields.discard("attitude")
         else:
             roll_deg, pitch_deg, yaw_deg = 0.0, 0.0, 0.0
             att_ts = None
-            att_boot_ms = None
             using_defaults = True
 
         return Telemetry(
@@ -350,9 +326,6 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
             gps_fix_type=self._gps_fix_type,
             gps_timestamp_utc=gps_ts,
             attitude_timestamp_utc=att_ts,
-            rangefinder_timestamp_utc=rf_ts,
-            gps_time_boot_ms=gps_boot_ms,
-            attitude_time_boot_ms=att_boot_ms,
         )
 
     def _run_receiver(self):
@@ -379,7 +352,7 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
             try:
                 # Read incoming MAVLink messages (filter directly for desired telemetry)
                 msg = self._master.recv_match(
-                    type=['ATTITUDE', 'GLOBAL_POSITION_INT', 'GPS_RAW_INT', 'DISTANCE_SENSOR', 'RANGEFINDER'],
+                    type=['ATTITUDE', 'GLOBAL_POSITION_INT', 'GPS_RAW_INT'],
                     blocking=False
                 )
                 if msg is None:
@@ -404,8 +377,6 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                         self._yaw_deg = math.degrees(msg.yaw) % 360.0
                         self._attitude_time = now_mono
                         self._attitude_utc_timestamp = utc_now
-                        boot_ms = getattr(msg, "time_boot_ms", None)
-                        self._attitude_time_boot_ms = int(boot_ms) if boot_ms is not None else None
                         updated = True
 
                 elif msg_type == 'GLOBAL_POSITION_INT':
@@ -427,8 +398,6 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                         self._alt_agl = self._relative_alt
                         self._position_time = now_mono
                         self._gps_utc_timestamp = utc_now
-                        boot_ms = getattr(msg, "time_boot_ms", None)
-                        self._gps_time_boot_ms = int(boot_ms) if boot_ms is not None else None
                         self._ground_speed = math.sqrt(vx * vx + vy * vy)
                         # heading in centi-degrees
                         if msg.hdg != 65535:
@@ -443,31 +412,6 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                         if self._lat == self.origin_lat and msg.lat != 0:
                             self._lat = msg.lat / 1e7
                             self._lon = msg.lon / 1e7
-
-                elif msg_type == 'DISTANCE_SENSOR':
-                    orientation = getattr(msg, "orientation", None)
-                    if orientation is None or int(orientation) == MAV_SENSOR_ROTATION_PITCH_270:
-                        dist_m = float(msg.current_distance) / 100.0
-                        min_cm = getattr(msg, "min_distance", None)
-                        max_cm = getattr(msg, "max_distance", None)
-                        in_bounds = math.isfinite(dist_m) and dist_m > 0
-                        if in_bounds and min_cm is not None and max_cm is not None and float(max_cm) > 0:
-                            in_bounds = (float(min_cm) / 100.0) <= dist_m <= (float(max_cm) / 100.0)
-                        if in_bounds:
-                            with self._lock:
-                                self._rangefinder_m = dist_m
-                                self._rangefinder_time = now_mono
-                                self._rangefinder_utc_timestamp = utc_now
-                                updated = True
-
-                elif msg_type == 'RANGEFINDER':
-                    dist_m = float(msg.distance)
-                    if math.isfinite(dist_m) and dist_m > 0:
-                        with self._lock:
-                            self._rangefinder_m = dist_m
-                            self._rangefinder_time = now_mono
-                            self._rangefinder_utc_timestamp = utc_now
-                            updated = True
 
                 if updated:
                     with self._lock:
