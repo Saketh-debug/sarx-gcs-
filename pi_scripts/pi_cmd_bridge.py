@@ -89,8 +89,20 @@ class ManagedProcess:
                 return False, f"Missing python executable: {run_cmd[0]}"
 
             if self.use_tmux:
+                log_path = os.path.join("/tmp", f"sarx_{self.tmux_session}.log")
+                try:
+                    with open(log_path, "w", encoding="utf-8"):
+                        pass
+                except Exception:
+                    pass
                 quoted = " ".join(shlex.quote(a) for a in run_cmd)
-                shell_cmd = f"cd {shlex.quote(self.cwd)} && {quoted}; exec bash"
+                inner_cmd = (
+                    f"cd {shlex.quote(self.cwd)} && "
+                    f"PYTHONUNBUFFERED=1 {quoted} 2>&1 | tee {shlex.quote(log_path)}; "
+                    f"echo \"[{self.name} exited with code ${{PIPESTATUS[0]}}]\" | tee -a {shlex.quote(log_path)}; "
+                    f"exec bash"
+                )
+                shell_cmd = f"bash -lc {shlex.quote(inner_cmd)}"
                 res = subprocess.run(
                     ["tmux", "new-session", "-d", "-s", self.tmux_session, shell_cmd],
                     capture_output=True,
@@ -99,6 +111,9 @@ class ManagedProcess:
                 if res.returncode != 0:
                     return False, f"tmux failed: {res.stderr.strip() or res.returncode}"
                 self.last_exit_code = None
+                threading.Thread(
+                    target=self._tmux_tail_loop, args=(log_path,), daemon=True
+                ).start()
                 return True, f"Started {self.name} in tmux '{self.tmux_session}'"
 
             env = os.environ.copy()
@@ -181,6 +196,29 @@ class ManagedProcess:
             self._log_queue.put_nowait((self.target_id, text))
         except queue.Full:
             pass
+
+    def _tmux_tail_loop(self, log_path: str) -> None:
+        """Tail a tmux session's tee log file and forward lines to _log_queue."""
+        offset = 0
+        while True:
+            alive = self._tmux_exists()
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                    f.seek(offset)
+                    chunk = f.read()
+                    offset = f.tell()
+                if chunk:
+                    for line in chunk.splitlines():
+                        self._enqueue_log(line)
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                self._enqueue_log(f"[tmux tail error] {exc}")
+                break
+            if not alive:
+                break
+            time.sleep(0.1)
+        self._on_exit_cb()
 
     def _reader_loop(self, proc: subprocess.Popen) -> None:
         assert proc.stdout is not None
