@@ -61,7 +61,7 @@ camera:
   #  -30.0 = 30° tilted down below horizon (standard scout angle)
   #  -45.0 = 45° oblique
   #  -90.0 = nadir (pointing straight down)
-  mount_pitch_deg: -30.0
+  mount_pitch_deg: -90.0
   mount_roll_deg: 0.0
   mount_yaw_deg: 0.0
   
