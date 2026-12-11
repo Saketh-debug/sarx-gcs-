@@ -236,6 +236,36 @@ class TestPipelineFixes(unittest.TestCase):
         mock_picam2.stop.assert_called_once()
         mock_picam2.close.assert_called_once()
 
+    def test_shutdown_releases_video_writers_before_camera_and_mavlink_stop(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = PiScoutPipeline({"output": {"directory": tmpdir, "record_video": True}})
+            events = []
+
+            vw = MagicMock()
+            vw.release.side_effect = lambda: events.append("video_release")
+            rvw = MagicMock()
+            rvw.release.side_effect = lambda: events.append("raw_video_release")
+            cam = MagicMock()
+            cam.stop.side_effect = lambda: (_ for _ in ()).throw(RuntimeError("camera hang"))
+            mav = MagicMock()
+            mav.stop.side_effect = lambda: events.append("mav_stop")
+
+            p.video_writer = vw
+            p.raw_video_writer = rvw
+            p.camera = cam
+            p.mavlink = mav
+            p.detecting = True
+
+            with patch("builtins.print", side_effect=BrokenPipeError("broken stdout")):
+                p.shutdown()
+
+            self.assertEqual(events[:2], ["video_release", "raw_video_release"])
+            self.assertIn("mav_stop", events)
+            self.assertIsNone(p.video_writer)
+            self.assertIsNone(p.raw_video_writer)
+            self.assertFalse(p.detecting)
+            self.assertTrue(p._shutting_down)
+
 
 if __name__ == "__main__":
     unittest.main()

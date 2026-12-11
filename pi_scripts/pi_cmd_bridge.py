@@ -20,12 +20,13 @@ import os
 import queue
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import zlib
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 os.environ.setdefault("MAVLINK20", "1")
 from pymavlink import mavutil
@@ -49,6 +50,7 @@ class ManagedProcess:
         on_exit_cb,
         use_tmux: bool = False,
         tmux_session: str = "",
+        pre_stop_fn: Optional[Callable[[], None]] = None,
     ) -> None:
         self.name = name
         self.target_id = target_id
@@ -58,8 +60,10 @@ class ManagedProcess:
         self._on_exit_cb = on_exit_cb
         self.use_tmux = use_tmux
         self.tmux_session = tmux_session or name
+        self._pre_stop_fn = pre_stop_fn
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._active_cmd: list[str] = list(cmd)
         self._stopping = False
         self.last_exit_code: Optional[int] = None
 
@@ -90,6 +94,7 @@ class ManagedProcess:
             if not os.path.isfile(run_cmd[0]):
                 return False, f"Missing python executable: {run_cmd[0]}"
 
+            self._active_cmd = list(run_cmd)
             if self.use_tmux:
                 log_path = os.path.join("/tmp", f"sarx_{self.tmux_session}.log")
                 try:
@@ -98,9 +103,11 @@ class ManagedProcess:
                 except Exception:
                     pass
                 quoted = " ".join(shlex.quote(a) for a in run_cmd)
+                # Use `tee -i` so tmux C-c doesn't kill tee and cause BrokenPipeError
+                # while the script is printing shutdown messages and closing MP4s.
                 inner_cmd = (
                     f"cd {shlex.quote(self.cwd)} && "
-                    f"PYTHONUNBUFFERED=1 {quoted} 2>&1 | tee {shlex.quote(log_path)}; "
+                    f"PYTHONUNBUFFERED=1 {quoted} 2>&1 | tee -i {shlex.quote(log_path)}; "
                     f"echo \"[{self.name} exited with code ${{PIPESTATUS[0]}}]\" | tee -a {shlex.quote(log_path)}"
                 )
                 shell_cmd = f"bash -lc {shlex.quote(inner_cmd)}"
@@ -141,35 +148,45 @@ class ManagedProcess:
             return True, f"Started {self.name} (pid={proc.pid})"
 
     def stop(self, graceful_timeout: float = 15.0) -> Tuple[bool, str]:
-        if self.use_tmux:
-            if not self._tmux_exists():
-                return False, f"{self.name} is not running"
-            subprocess.run(
-                ["tmux", "send-keys", "-t", self.tmux_session, "C-c"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            deadline = time.time() + graceful_timeout
-            while time.time() < deadline:
-                if not self._tmux_exists():
-                    return True, f"Stopped {self.name} (tmux '{self.tmux_session}')"
-                time.sleep(0.2)
-            subprocess.run(
-                ["tmux", "kill-session", "-t", self.tmux_session],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            return True, f"Killed tmux '{self.tmux_session}' after timeout"
-
         with self._lock:
-            proc = self._proc
-            if proc is None or proc.poll() is not None:
-                return False, f"{self.name} is not running"
             if self._stopping:
                 return True, f"{self.name} is already stopping"
+            if self.use_tmux:
+                if not self._tmux_exists():
+                    return False, f"{self.name} is not running"
+                proc = None
+            else:
+                proc = self._proc
+                if proc is None or proc.poll() is not None:
+                    return False, f"{self.name} is not running"
             self._stopping = True
 
         try:
+            if self._pre_stop_fn is not None:
+                try:
+                    self._pre_stop_fn()
+                except Exception as exc:
+                    self._enqueue_log(f"[bridge] pre-stop hook error for {self.name}: {exc}")
+
+            if self.use_tmux:
+                subprocess.run(
+                    ["tmux", "send-keys", "-t", self.tmux_session, "C-c"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                deadline = time.time() + graceful_timeout
+                while time.time() < deadline:
+                    if not self._tmux_exists():
+                        return True, f"Stopped {self.name} (tmux '{self.tmux_session}')"
+                    time.sleep(0.2)
+                subprocess.run(
+                    ["tmux", "kill-session", "-t", self.tmux_session],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True, f"Killed tmux '{self.tmux_session}' after timeout"
+
+            assert proc is not None
             # Send SIGINT first so saketh.py / pi_scout_runner.py clean up safely
             # (flush VideoWriter, stop camera/MAVLink) without corrupting MP4s.
             sig = signal.SIGINT if os.name == "posix" else signal.CTRL_C_EVENT
@@ -429,6 +446,7 @@ class PiCommandBridge:
             on_exit_cb=self.send_status,
             use_tmux=self.use_tmux,
             tmux_session="video",
+            pre_stop_fn=self._stop_scout_via_udp,
         )
         self.mission = ManagedProcess(
             name="saketh",
@@ -452,6 +470,27 @@ class PiCommandBridge:
             use_tmux=self.use_tmux,
             tmux_session="flight",
         )
+
+    def _stop_scout_via_udp(self) -> None:
+        """Ask pi_scout_runner to finalize its VideoWriter over local UDP before SIGINT."""
+        ctrl_port = 14560
+        cmd = self.scout._active_cmd
+        if "--ctrl-port" in cmd:
+            idx = cmd.index("--ctrl-port")
+            if idx + 1 < len(cmd):
+                try:
+                    ctrl_port = int(cmd[idx + 1])
+                except ValueError:
+                    pass
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(1.5)
+        try:
+            sock.sendto(json.dumps({"cmd": "stop"}).encode("utf-8"), ("127.0.0.1", ctrl_port))
+            sock.recvfrom(1024)
+        except Exception:
+            pass
+        finally:
+            sock.close()
 
     def _next_seq(self) -> int:
         self._seq_out = (self._seq_out + 1) & 0xFF
@@ -648,6 +687,12 @@ class PiCommandBridge:
             time.sleep(0.08)
 
     def run(self) -> None:
+        def _handle_sigterm(_signum, _frame) -> None:
+            self._running = False
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
         print(f"[bridge] Listening on {self.conn_str} (base_dir={self.base_dir})")
         threading.Thread(target=self._heartbeat_and_status_loop, daemon=True).start()
         threading.Thread(target=self._log_sender_loop, daemon=True).start()
@@ -663,6 +708,7 @@ class PiCommandBridge:
             print("\n[bridge] Shutting down...")
         finally:
             self._running = False
+            signal.signal(signal.SIGTERM, prev_sigterm)
             if self.mission.is_running():
                 self.mission.stop()
             if self.scout.is_running():

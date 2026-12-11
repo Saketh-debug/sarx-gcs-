@@ -51,6 +51,14 @@ from src.telemetry.param_logger import TelemetryParameterLogger
 from src.camera.threaded_capture import ThreadedCamera
 
 
+def _safe_print(*args, **kwargs) -> None:
+    """Print without crashing if stdout/stderr pipe closed during teardown."""
+    try:
+        print(*args, **kwargs)
+    except (BrokenPipeError, OSError):
+        pass
+
+
 def _has_display() -> bool:
     return sys.platform == "win32" or bool(
         os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
@@ -167,6 +175,7 @@ class PiScoutPipeline:
         self.detecting = not self.standby
         self._ctrl_lock = threading.Lock()
         self._ctrl_sock: Optional[socket.socket] = None
+        self._shutting_down = False
         self._frame_width = self.camera_width
         self._frame_height = self.camera_height
 
@@ -473,12 +482,14 @@ class PiScoutPipeline:
 
     def run(self):
         def _handle_sigterm(signum, frame):
-            print("\n[!] SIGTERM received, shutting down cleanly...")
+            _safe_print("\n[!] SIGTERM received, shutting down cleanly...")
             self.running = False
 
         def _handle_sigint(signum, frame):
+            if self._shutting_down:
+                return
             if self.running:
-                print("\n[!] SIGINT received, finishing frame and shutting down cleanly...")
+                _safe_print("\n[!] SIGINT received, finishing frame and shutting down cleanly...")
                 self.running = False
             else:
                 raise KeyboardInterrupt
@@ -648,11 +659,14 @@ class PiScoutPipeline:
                     )
 
         except KeyboardInterrupt:
-            print("\n[!] User interrupted mission.")
+            _safe_print("\n[!] User interrupted mission.")
         finally:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            signal.signal(signal.SIGINT, prev_sigint)
-            self.shutdown()
+            self._shutting_down = True
+            try:
+                self.shutdown()
+            finally:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+                signal.signal(signal.SIGINT, prev_sigint)
 
     def _export_live_survivors(self, survivors: List[SurvivorTarget]):
         """Exports real-time JSON and CSV for delivery drones & ground control station."""
@@ -722,52 +736,77 @@ class PiScoutPipeline:
             cv2.putText(frame, label, (u - 10, v + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 220, 50), 1)
 
     def shutdown(self):
-        print("\n" + "=" * 78)
-        print(" SHUTTING DOWN PI SCOUT PIPELINE")
-        print("=" * 78)
+        self._shutting_down = True
+        _safe_print("\n" + "=" * 78)
+        _safe_print(" SHUTTING DOWN PI SCOUT PIPELINE")
+        _safe_print("=" * 78)
 
+        # 1. Close UDP control server so no new session starts during teardown
         if self._ctrl_sock:
             try:
                 self._ctrl_sock.close()
             except Exception:
                 pass
             self._ctrl_sock = None
+
+        # 2. Finalize VideoWriters and output files FIRST so camera/MAVLink teardown
+        #    delays or errors can never leave an unfinalized/corrupted MP4.
+        confirmed = []
+        with self._ctrl_lock:
+            self.detecting = False
+            for attr_name in ("video_writer", "raw_video_writer"):
+                writer = getattr(self, attr_name)
+                if writer is not None:
+                    try:
+                        writer.release()
+                    except Exception as exc:
+                        _safe_print(f"[WARN] Failed releasing {attr_name}: {exc}")
+                    setattr(self, attr_name, None)
+
+            if self.param_logger is not None:
+                try:
+                    self.param_logger.close()
+                except Exception as exc:
+                    _safe_print(f"[WARN] Failed closing param_logger: {exc}")
+                self.param_logger = None
+
+            confirmed = self.survivor_table.get_confirmed_survivors() if self.survivor_table else []
+            if self.live_json_path and self.live_csv_path:
+                try:
+                    self._export_live_survivors(confirmed)
+                except Exception as exc:
+                    _safe_print(f"[WARN] Failed exporting final survivors: {exc}")
+
+        # 3. Stop camera, MAVLink reader, and any OpenCV GUI windows
         if self.camera:
-            self.camera.stop()
+            try:
+                self.camera.stop()
+            except Exception as exc:
+                _safe_print(f"[WARN] Camera stop error: {exc}")
         if self.mavlink:
-            self.mavlink.stop()
-        if self.video_writer:
-            self.video_writer.release()
-            self.video_writer = None
-        if self.raw_video_writer:
-            self.raw_video_writer.release()
-            self.raw_video_writer = None
-        if self.param_logger is not None:
-            self.param_logger.close()
-            self.param_logger = None
+            try:
+                self.mavlink.stop()
+            except Exception as exc:
+                _safe_print(f"[WARN] MAVLink stop error: {exc}")
         if not self.headless:
             try:
                 cv2.destroyAllWindows()
             except cv2.error:
                 pass
 
-        confirmed = self.survivor_table.get_confirmed_survivors() if self.survivor_table else []
-        if self.live_json_path and self.live_csv_path:
-            self._export_live_survivors(confirmed)
-
-        print(f"[+] Total Unique Confirmed Survivors Identified: {len(confirmed)}")
+        _safe_print(f"[+] Total Unique Confirmed Survivors Identified: {len(confirmed)}")
         for s in confirmed:
-            print(
+            _safe_print(
                 f"   Survivor #{s.survivor_id:02d}: "
                 f"Lat={s.latitude:.7f}, Lon={s.longitude:.7f} | "
                 f"Confidence={s.confidence:.2f} | Frames={s.detection_count}"
             )
-        print(f"[+] Target files written to folder: {self.output_dir}")
-        print(f"    - JSON:  {self.live_json_path}")
-        print(f"    - CSV:   {self.live_csv_path}")
+        _safe_print(f"[+] Target files written to folder: {self.output_dir}")
+        _safe_print(f"    - JSON:  {self.live_json_path}")
+        _safe_print(f"    - CSV:   {self.live_csv_path}")
         if self.save_video:
-            print(f"    - Video: {self.video_out_path}")
-        print("=" * 78 + "\n")
+            _safe_print(f"    - Video: {self.video_out_path}")
+        _safe_print("=" * 78 + "\n")
 
 
 def build_arg_parser(defaults: Dict[str, Any]) -> argparse.ArgumentParser:
