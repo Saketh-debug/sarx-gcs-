@@ -896,6 +896,20 @@ def build_arg_parser(defaults: Dict[str, Any]) -> argparse.ArgumentParser:
     return parser
 
 
+def print_active_flags(args: argparse.Namespace, cfg: Dict[str, Any]) -> None:
+    """Print all active CLI flags and resolved camera settings at launch."""
+    cam = cfg.get("camera", {})
+    print("\n" + "=" * 78)
+    print(" ACTIVE LAUNCH FLAGS & RESOLVED PARAMETERS")
+    print("=" * 78)
+    for key in sorted(vars(args)):
+        flag_name = f"--{key.replace('_', '-')}"
+        print(f"  {flag_name:<18}: {getattr(args, key)!r}")
+    print(f"  {'resolved-size':<18}: {cam.get('width', 1280)}x{cam.get('height', 720)}")
+    print(f"  {'exposure-mode':<18}: {cam.get('exposure_mode', 'sport')!r}")
+    print("=" * 78, flush=True)
+
+
 def main():
     # 1. First parse --config if specified
     pre_parser = argparse.ArgumentParser(add_help=False)
@@ -957,7 +971,8 @@ def main():
     cfg["standby"] = args.standby
     cfg["ctrl_port"] = args.ctrl_port
 
-    # 5. Run pipeline
+    # 5. Print active flags and run pipeline
+    print_active_flags(args, cfg)
     pipeline = PiScoutPipeline(cfg)
     pipeline.run()
 
