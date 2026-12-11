@@ -27,7 +27,18 @@ dist/
 # Output folders & logs
 output/
 **/output/
+runs/
+datasets/
 *.log
 *.tmp
+*.mkv
+*.mp4
+*.avi
 geotag_vid_detection/output/
 .DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+.env

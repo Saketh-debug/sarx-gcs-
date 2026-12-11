@@ -131,6 +131,7 @@ class PiScoutPipeline:
         self.min_grazing_angle_deg = self._resolve_min_grazing_angle(geo)
         self.max_bank_deg = float(geo.get("max_bank_deg", 20.0))
         self.max_pitch_deg = float(geo.get("max_pitch_deg", 25.0))
+        self.min_geotag_alt_m = float(geo.get("min_geotag_alt_m", 3.0))
         self.anchor_mode_cfg = str(geo.get("anchor_mode", "bottom_center")).strip().lower()
         if self.anchor_mode_cfg not in ("bottom_center", "center", "auto"):
             raise ValueError(
@@ -145,6 +146,7 @@ class PiScoutPipeline:
             print("[WARN] No display detected; forcing headless output.")
             self.headless = True
         self.save_video = bool(out.get("record_video", True))
+        self.save_raw_video = bool(out.get("record_raw_video", True))
         self.video_filename_cfg = out.get("video_filename") or ""
         self.video_codec = str(out.get("video_codec", "mp4v")).strip() or "mp4v"
         ext = str(out.get("video_extension", ".mp4")).strip() or ".mp4"
@@ -377,7 +379,9 @@ class PiScoutPipeline:
 
             if self.save_video:
                 self.video_writer = self._open_video_writer(self.video_out_path)
-                self.raw_video_writer = self._open_video_writer(self.raw_video_out_path)
+                self.raw_video_writer = (
+                    self._open_video_writer(self.raw_video_out_path) if self.save_raw_video else None
+                )
                 print(f"[Vision] Recording started ({self.video_codec}) -> {self.video_out_path}", flush=True)
                 if self.raw_video_writer is not None:
                     print(f"[Vision] Raw recording started ({self.video_codec}) -> {self.raw_video_out_path}", flush=True)
@@ -449,19 +453,33 @@ class PiScoutPipeline:
                 elif cmd == "stop":
                     self._stop_session()
                 confirmed = self.survivor_table.get_confirmed_survivors() if self.survivor_table else []
+                live_confirmed = [s for s in confirmed if not s.using_defaults]
+                first_src = live_confirmed[0] if live_confirmed else (confirmed[0] if confirmed else None)
                 first_s = None
-                if confirmed:
-                    s0 = confirmed[0]
+                if first_src is not None:
                     first_s = {
-                        "id": s0.survivor_id,
-                        "lat": round(s0.latitude, 7),
-                        "lon": round(s0.longitude, 7),
+                        "id": first_src.survivor_id,
+                        "lat": round(first_src.latitude, 7),
+                        "lon": round(first_src.longitude, 7),
+                        "using_defaults": bool(first_src.using_defaults),
                     }
+                confirmed_payload = [
+                    {
+                        "id": s.survivor_id,
+                        "lat": round(s.latitude, 7),
+                        "lon": round(s.longitude, 7),
+                        "conf": round(s.confidence, 3),
+                        "detections": s.detection_count,
+                        "using_defaults": bool(s.using_defaults),
+                    }
+                    for s in live_confirmed
+                ]
                 reply = json.dumps({
                     "active": self.detecting,
                     "recording": self.video_writer is not None,
                     "survivors": len(confirmed),
                     "first_survivor": first_s,
+                    "confirmed_survivors": confirmed_payload,
                 }).encode("utf-8")
                 try:
                     self._ctrl_sock.sendto(reply, addr)
@@ -541,19 +559,28 @@ class PiScoutPipeline:
                     if self.param_logger is not None:
                         self.param_logger.log(telem)
 
-                    # 3. Detect Persons
+                    # 3. Detect Persons (filter impossible full-frame artifacts when airborne)
                     detections = self.detector.detect(frame, frame_idx=frame_count, timestamp=timestamp)
+                    fh, fw = frame.shape[:2]
+                    detections = [
+                        d for d in detections
+                        if not (d.bbox.width > 0.85 * fw and d.bbox.height > 0.85 * fh)
+                    ]
 
                     # 4. Multi-Object Tracking across consecutive frames
                     active_tracks = self.tracker.update(detections, frame_count)
 
-                    # 5. Ray-Casting & Spatial Deduplication (skip during steep banked turns)
+                    # 5. Ray-Casting & Spatial Deduplication (skip during steep turns, low takeoff/ground alt, or transient GPS loss)
                     confirmed_in_frame = []
                     attitude_stable = (
                         abs(telem.roll_deg) <= self.max_bank_deg
                         and abs(telem.pitch_deg) <= self.max_pitch_deg
                     )
-                    if attitude_stable:
+                    live_fc_connected = bool(self.mavlink and self.mavlink.is_connected)
+                    telem_valid_for_geotag = (not live_fc_connected) or (
+                        not telem.using_defaults and telem.altitude_agl >= self.min_geotag_alt_m
+                    )
+                    if attitude_stable and telem_valid_for_geotag:
                         for track in active_tracks:
                             geotag = self.engine.pixel_to_geotag(
                                 track.smooth_u,

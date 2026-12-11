@@ -48,6 +48,25 @@ class NcnnPersonDetector(BaseDetector):
                 f"NCNN param/bin files not found in {resolved}"
             )
 
+        # NCNN graphs have static input/anchor shapes; sync imgsz to metadata.yaml if exported differently
+        meta_path = os.path.join(resolved, "metadata.yaml")
+        if os.path.isfile(meta_path):
+            try:
+                import yaml
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    meta = yaml.safe_load(mf) or {}
+                meta_imgsz = meta.get("imgsz")
+                if isinstance(meta_imgsz, list) and len(meta_imgsz) >= 1:
+                    exported_sz = int(meta_imgsz[0])
+                    if exported_sz > 0 and exported_sz % 32 == 0 and exported_sz != int(imgsz):
+                        print(
+                            f"[WARN] NCNN model {resolved} was exported at imgsz={exported_sz} "
+                            f"(config requested {imgsz}); using exported imgsz={exported_sz}."
+                        )
+                        imgsz = exported_sz
+            except Exception:
+                pass
+
         import ncnn
 
         self._ncnn = ncnn

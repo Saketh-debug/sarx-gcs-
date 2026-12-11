@@ -71,14 +71,13 @@ camera:
   # Optional YAML calibration file containing K (3x3 camera matrix) and D (distortion coeffs)
   calibration_file: null
 
-  # IMX219 exposure / shutter speed settings (reduces motion blur on moving drone)
-  # shutter_us: 0 = auto-exposure (recommended: uses exposure_mode "sport" so indoor/outdoor both expose properly)
-  #             >0 = fixed shutter in microseconds (e.g. 2000 = 1/500s); pair with analogue_gain if too dark
-  shutter_us: 0
+  # IMX219 exposure / shutter speed settings (reduces motion/vibration blur on moving drone)
+  # 1500 us = 1/667s fast shutter freezes rotor/airframe vibration outdoors; set 0 for auto-sport indoors
+  shutter_us: 1500
   # exposure_mode: used when shutter_us == 0 ("sport" / "short" prioritizes fast shutter with auto-gain)
   exposure_mode: "sport"
   # analogue_gain: used only when shutter_us > 0 (0.0 = auto-default 4.0x gain for fixed shutter, 1.0-16.0 manual)
-  analogue_gain: 0.0
+  analogue_gain: 2.0
 
   # Flip video vertically (true = camera is mounted upside down / vertically inverted)
   invert_vertical: true
@@ -87,11 +86,11 @@ detection:
   # Inference backend: "auto" (prefers NCNN, falls back to ONNX), "ncnn", or "onnx"
   backend: "auto"
 
-  # Primary NCNN model directory (exported via tools/export_ncnn.py)
-  model_path: "models/yolo26n_ncnn_model"
+  # Primary NCNN model directory (fine-tuned rotation-invariant nadir detector; exported via tools/finetune_nadir_yolo.py)
+  model_path: "models/yolo26n_nadir_ncnn_model"
 
   # Fallback ONNX model when NCNN model/runtime is unavailable
-  fallback_onnx_path: "models/yolo26n_640.onnx"
+  fallback_onnx_path: "models/yolo26n_nadir.onnx"
 
   # Square inference input size (multiple of 32; 640 for higher Pi FPS, 1280 for distant targets)
   imgsz: 640
@@ -130,11 +129,14 @@ geotagging:
   max_bank_deg: 20.0
   max_pitch_deg: 25.0
 
+  # Minimum live altitude AGL (m) before registering survivor geotags (prevents ground/launch crew tags)
+  min_geotag_alt_m: 3.0
+
   # Bounding box anchor point for ground raycasting:
-  #   "bottom_center" = feet/legs (enforced default; eliminates height-parallax bias)
+  #   "bottom_center" = feet/legs (for tilted oblique camera)
   #   "center"        = bbox center
-  #   "auto"          = "center" when mount_pitch_deg <= -75 deg, else "bottom_center"
-  anchor_mode: "bottom_center"
+  #   "auto"          = "center" when mount_pitch_deg <= -75 deg (nadir), else "bottom_center"
+  anchor_mode: "auto"
 
 output:
   # Base output folder (each run creates a timestamped subfolder: output/YYYY-MM-DD_HH-MM-SS/)
@@ -146,10 +148,11 @@ output:
   # Headless mode (true = no OpenCV GUI window, necessary for SSH/flight)
   headless: true
   
-  # Record annotated video into the timestamped run subfolder (plain MP4)
+  # Record annotated + raw video into the timestamped run subfolder (crash-safe MJPG in MKV)
   record_video: true
+  record_raw_video: true
   video_filename: ""
-  video_codec: "mp4v"
-  video_extension: ".mp4"
+  video_codec: "MJPG"
+  video_extension: ".mkv"
   update_interval_s: 2.0
   telemetry_log_flush_interval: 10

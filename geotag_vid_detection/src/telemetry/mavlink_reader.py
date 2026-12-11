@@ -83,7 +83,7 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
 
         # Latest telemetry snapshot & short ring buffer for frame-timestamp matching
         self._latest_telemetry: Optional[Telemetry] = None
-        self._telemetry_history: deque = deque(maxlen=100)
+        self._telemetry_history: deque = deque(maxlen=500)
 
         # Internal state registers (dynamically updated from real sensors)
         self._lat: float = origin_lat
@@ -146,13 +146,50 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
             self._thread.join(timeout=2.0)
         self._close_master()
 
+    @staticmethod
+    def _is_autopilot_heartbeat(hb: Any) -> bool:
+        """Return True only for a real flight-controller autopilot heartbeat (comp 1)."""
+        if hb is None:
+            return False
+        get_type = getattr(hb, "get_type", None)
+        if callable(get_type) and get_type() != "HEARTBEAT":
+            return False
+        comp_id = hb.get_srcComponent() if hasattr(hb, "get_srcComponent") else getattr(hb, "srcComponent", None)
+        if comp_id != 1:
+            return False
+        hb_type = getattr(hb, "type", None)
+        # Ignore GCS (6) and onboard companion computers (18) even if misaddressed.
+        if hb_type in (6, 18):
+            return False
+        return True
+
+    @staticmethod
+    def _mavlink_router_active() -> bool:
+        """Return True if mavlink-routerd is running locally so serial port contention is avoided."""
+        try:
+            import subprocess
+            res = subprocess.run(
+                ["pgrep", "-x", "mavlink-routerd"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
+
     def _attempt_connection_to_port(self, port_str: str) -> bool:
         if not self._running:
             return False
         try:
             from pymavlink import mavutil
             print(f"[MAVLink] Connecting to Flight Controller on: {port_str} (baud: {self.baudrate})...")
-            self._master = mavutil.mavlink_connection(port_str, baud=self.baudrate)
+            self._master = mavutil.mavlink_connection(
+                port_str,
+                baud=self.baudrate,
+                source_system=1,
+                source_component=193,
+            )
 
             # Reset USB CDC DTR and flush any stale buffered bytes from a prior session
             port = getattr(self._master, "port", None)
@@ -166,21 +203,22 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                 except Exception:
                     pass
 
-            # Wait for heartbeat in 1s slices so stop() / Ctrl+C aborts promptly
+            # Wait for autopilot heartbeat (comp 1) in 1s slices so stop() aborts promptly
             print(f"[MAVLink] Waiting up to {self.timeout_s:.0f}s for Cube Orange heartbeat...")
             hb = None
             deadline = time.time() + self.timeout_s
             while self._running and time.time() < deadline:
                 slice_timeout = min(1.0, max(0.1, deadline - time.time()))
-                hb = self._master.wait_heartbeat(timeout=slice_timeout)
-                if hb:
+                cand = self._master.wait_heartbeat(timeout=slice_timeout)
+                if self._is_autopilot_heartbeat(cand):
+                    hb = cand
                     break
             if hb and self._running:
                 self.is_connected = True
                 self.actual_port = port_str
-                # Read true source IDs from received heartbeat
-                self.target_sys = hb.get_srcSystem()
-                self.target_comp = hb.get_srcComponent()
+                # Read true source IDs from received autopilot heartbeat
+                self.target_sys = hb.get_srcSystem() or 1
+                self.target_comp = hb.get_srcComponent() or 1
                 self._master.target_system = self.target_sys
                 self._master.target_component = self.target_comp
 
@@ -229,12 +267,15 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
         detected = find_available_serial_ports()
 
         if self.connection_string.lower() == "auto":
+            if self._mavlink_router_active():
+                # When mavlink-router owns the Pixhawk serial port, connect via its vision UDP endpoint first.
+                candidate_ports.append("udpin:127.0.0.1:14551")
             priority_order = ["/dev/ttyACM0", "/dev/ttyACM1", "/dev/ttyUSB0", "/dev/serial0", "/dev/ttyAMA0"]
             for p in priority_order:
                 if p in detected:
                     candidate_ports.append(p)
             for d in detected:
-                if d not in candidate_ports and "ttyAMA10" not in d:
+                if d not in candidate_ports and "ttyAMA10" not in d and not d.startswith("/dev/ttyS"):
                     candidate_ports.append(d)
             if not candidate_ports:
                 candidate_ports = priority_order
@@ -250,8 +291,13 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
         for p in candidate_ports:
             if not self._running:
                 break
-            # Give USB CDC ports (ttyACM*) the full configured timeout (e.g. 10s), shorter for unused UARTs
-            self.timeout_s = old_timeout if "ttyACM" in p else min(old_timeout, 3.0)
+            # Give USB CDC ports (ttyACM*) the full configured timeout (e.g. 10s), shorter for UDP/unused UARTs
+            if "ttyACM" in p:
+                self.timeout_s = old_timeout
+            elif p.startswith("udp"):
+                self.timeout_s = min(old_timeout, 4.0)
+            else:
+                self.timeout_s = min(old_timeout, 3.0)
             if self._attempt_connection_to_port(p):
                 self.timeout_s = old_timeout
                 return True
@@ -340,6 +386,7 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
             with self._lock:
                 self._latest_telemetry = self._build_snapshot(time.time())
 
+        consecutive_errors = 0
         while self._running:
             if not self.is_connected or self._master is None:
                 now_mono = time.monotonic()
@@ -356,9 +403,14 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                     blocking=False
                 )
                 if msg is None:
+                    consecutive_errors = 0
                     time.sleep(0.005)
                     continue
 
+                if msg.get_srcSystem() != self.target_sys or msg.get_srcComponent() != self.target_comp:
+                    continue
+
+                consecutive_errors = 0
                 msg_type = msg.get_type()
                 now = time.time()
                 now_mono = time.monotonic()
@@ -412,6 +464,8 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                         if self._lat == self.origin_lat and msg.lat != 0:
                             self._lat = msg.lat / 1e7
                             self._lon = msg.lon / 1e7
+                        if self._position_time is not None:
+                            updated = True
 
                 if updated:
                     with self._lock:
@@ -419,8 +473,12 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                         self._latest_telemetry = sample
                         self._telemetry_history.append(sample)
 
-            except Exception:
-                self._close_master()
+            except Exception as exc:
+                consecutive_errors += 1
+                if consecutive_errors >= 5:
+                    print(f"[MAVLink] Receiver error ({exc}); reconnecting...")
+                    self._close_master()
+                    consecutive_errors = 0
                 time.sleep(0.05)
 
     def get_latest_telemetry(self) -> Optional[Telemetry]:

@@ -157,6 +157,7 @@ class VisionClient:
         self.active: Optional[bool] = None
         self.survivors: int = 0
         self.first_survivor: Optional[dict] = None
+        self.confirmed_survivors: List[dict] = []
         self._last_ok: float = 0.0
         self._last_poll: float = 0.0
         self._lock = threading.Lock()
@@ -165,21 +166,35 @@ class VisionClient:
         with self._lock:
             try:
                 self.sock.sendto(json.dumps({"cmd": cmd}).encode("utf-8"), self.addr)
-                data, _ = self.sock.recvfrom(1024)
+                data, _ = self.sock.recvfrom(4096)
                 reply = json.loads(data.decode("utf-8"))
                 self.active = bool(reply.get("active", False))
                 self.survivors = int(reply.get("survivors", 0))
                 self.first_survivor = reply.get("first_survivor")
+                clist = reply.get("confirmed_survivors")
+                if isinstance(clist, list):
+                    self.confirmed_survivors = list(clist)
+                elif self.first_survivor is not None:
+                    self.confirmed_survivors = [self.first_survivor]
+                else:
+                    self.confirmed_survivors = []
                 self._last_ok = time.time()
                 return True
             except Exception:
                 if self._last_ok == 0.0 or (time.time() - self._last_ok) > 3.5:
                     self.active = None
                     self.first_survivor = None
+                    self.confirmed_survivors = []
                 return False
 
+    def snapshot_confirmed(self) -> List[dict]:
+        with self._lock:
+            return [dict(s) for s in self.confirmed_survivors]
+
     def start(self) -> None:
-        self.first_survivor = None
+        with self._lock:
+            self.first_survivor = None
+            self.confirmed_survivors = []
         threading.Thread(target=self.send_cmd_sync, args=("start",), daemon=True).start()
 
     def stop(self) -> None:
@@ -241,22 +256,37 @@ class MavClient:
             1,
         )
 
+    @staticmethod
+    def _is_autopilot_heartbeat(hb) -> bool:
+        """Accept only autopilot heartbeats (comp 1), ignoring GCS/companion bridges."""
+        if hb is None or hb.get_type() != "HEARTBEAT":
+            return False
+        src_comp = hb.get_srcComponent()
+        if src_comp != mavutil.mavlink.MAV_COMP_ID_AUTOPILOT1:
+            return False
+        hb_type = getattr(hb, "type", None)
+        if hb_type in (
+            mavutil.mavlink.MAV_TYPE_GCS,
+            mavutil.mavlink.MAV_TYPE_ONBOARD_CONTROLLER,
+        ):
+            return False
+        return True
+
     def wait_heartbeat(self, timeout: float = 30.0) -> bool:
         print(f"[mav] Waiting for flight controller heartbeat on {self.conn_str} ...")
         deadline = time.time() + timeout
         while time.time() < deadline:
             hb = self.master.wait_heartbeat(timeout=1.0)
-            if hb is None or hb.get_type() != "HEARTBEAT":
+            if not self._is_autopilot_heartbeat(hb):
                 continue
-            if getattr(hb, "type", None) != mavutil.mavlink.MAV_TYPE_GCS:
-                self._target_sys = hb.get_srcSystem() or 1
-                self._target_comp = hb.get_srcComponent() or 1
-                with self.tlm._lock:
-                    self.tlm.connected = True
-                    self.tlm.last_heartbeat = time.time()
-                print(f"[mav] Connected (sys={self._target_sys}, comp={self._target_comp})")
-                self.request_streams()
-                return True
+            self._target_sys = hb.get_srcSystem() or 1
+            self._target_comp = hb.get_srcComponent() or 1
+            with self.tlm._lock:
+                self.tlm.connected = True
+                self.tlm.last_heartbeat = time.time()
+            print(f"[mav] Connected (sys={self._target_sys}, comp={self._target_comp})")
+            self.request_streams()
+            return True
         return False
 
     def start(self) -> None:
@@ -281,7 +311,7 @@ class MavClient:
             src_comp = msg.get_srcComponent()
             is_vehicle = (
                 src_sys == self._target_sys
-                and (src_comp == self._target_comp or src_comp == 1)
+                and src_comp == self._target_comp
                 and getattr(msg, "type", None) != mavutil.mavlink.MAV_TYPE_GCS
             )
             if not is_vehicle:
@@ -389,6 +419,20 @@ class MavClient:
             0, 0, 0, 0, 0, 0, 0, math.radians(yaw_rate_deg_s),
         )
 
+    def play_tune(self, tune: bytes = b"MFT220L8GCG") -> None:
+        """Ask ArduPilot to play an audible buzzer tune if a buzzer is fitted."""
+        try:
+            self.master.mav.play_tune_send(self._target_sys, self._target_comp, tune)
+        except Exception:
+            pass
+
+    def rtl(self) -> None:
+        """Command Return-To-Launch mode."""
+        try:
+            self.set_mode("RTL")
+        except Exception:
+            self.land()
+
     def land(self) -> None:
         self.master.mav.command_long_send(
             self._target_sys,
@@ -416,6 +460,52 @@ def check_guided_and_armed(tlm: Telemetry, guided_lost_count: int) -> Tuple[bool
     else:
         guided_lost_count = 0
     return True, guided_lost_count
+
+
+def _select_next_survivor(
+    candidates: List[dict],
+    handled_ids: set,
+    takeoff_lat: float,
+    takeoff_lon: float,
+    launch_exclude_radius_m: float,
+    max_wp_dist_m: float,
+) -> Optional[dict]:
+    """Return the first unhandled survivor outside the launch exclusion zone and range limits."""
+    for s in candidates:
+        try:
+            sid = int(s["id"])
+            lat = float(s["lat"])
+            lon = float(s["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if sid in handled_ids:
+            continue
+        if s.get("using_defaults"):
+            continue
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            continue
+        d_from_launch = haversine_m(takeoff_lat, takeoff_lon, lat, lon)
+        if d_from_launch <= launch_exclude_radius_m:
+            print(
+                f"[vision-filter] Ignoring survivor ID={sid} ({d_from_launch:.1f}m from launch <= {launch_exclude_radius_m:.1f}m)"
+            )
+            handled_ids.add(sid)
+            continue
+        if d_from_launch > max_wp_dist_m:
+            print(
+                f"[vision-filter] Ignoring out-of-range survivor ID={sid} ({d_from_launch:.0f}m > {max_wp_dist_m:.0f}m)"
+            )
+            handled_ids.add(sid)
+            continue
+        return s
+    return None
+
+
+def _is_low_battery(tlm: Telemetry, min_batt_pct: int, min_volt: float) -> bool:
+    """Return True if battery percentage or voltage indicates low battery."""
+    pct_low = min_batt_pct > 0 and 0 <= tlm.battery_remaining <= min_batt_pct
+    volt_low = min_volt > 0.0 and 0.5 < tlm.voltage_v <= min_volt
+    return pct_low or volt_low
 
 
 def run_mission(args: argparse.Namespace) -> int:
@@ -613,17 +703,35 @@ def run_mission(args: argparse.Namespace) -> int:
                 print("[error] Arm timeout (check [fc] PreArm messages above). Aborting.")
                 return 1
 
-        # 6. Takeoff & Start Vision
+        # 6. Takeoff (start vision ONLY after reaching target altitude so launch crew isn't tagged!)
         print(f"[takeoff] Commanding takeoff to {args.alt:.1f} m...")
-        vision.start()
         mav.takeoff(args.alt)
         takeoff_start = time.time()
         guided_lost = 0
+        low_batt_since: Optional[float] = None
+
+        def _check_safety(cur_tlm: Telemetry) -> bool:
+            nonlocal guided_lost, low_batt_since
+            ok, guided_lost = check_guided_and_armed(cur_tlm, guided_lost)
+            if not ok:
+                return False
+            if _is_low_battery(cur_tlm, args.rtl_batt, args.rtl_volt):
+                if low_batt_since is None:
+                    low_batt_since = time.monotonic()
+                elif time.monotonic() - low_batt_since >= 2.0:
+                    print(
+                        f"\n[FAILSAFE] Low battery ({cur_tlm.battery_remaining}%, {cur_tlm.voltage_v:.2f}V) -> commanding RTL!"
+                    )
+                    vision.stop()
+                    mav.rtl()
+                    return False
+            else:
+                low_batt_since = None
+            return True
 
         while True:
             tlm = mav.snapshot()
-            ok, guided_lost = check_guided_and_armed(tlm, guided_lost)
-            if not ok:
+            if not _check_safety(tlm):
                 return 1
             if tlm.last_takeoff_ack_result not in (
                 None,
@@ -652,76 +760,114 @@ def run_mission(args: argparse.Namespace) -> int:
                 print(f"[launch-wp] Moving to specified launch coordinate ({d_launch:.1f}m)...")
                 while True:
                     tlm = mav.snapshot()
-                    ok, guided_lost = check_guided_and_armed(tlm, guided_lost)
-                    if not ok:
+                    if not _check_safety(tlm):
                         return 1
                     mav.goto(launch_pt[0], launch_pt[1], args.alt)
                     if haversine_m(tlm.lat, tlm.lon, launch_pt[0], launch_pt[1]) <= args.accept_radius:
                         break
                     time.sleep(0.1)
 
-        # 7. Navigate waypoints with Person-Detect Test diversion
-        person_handled = False
+        # Activate vision now that the drone is at survey altitude; ignore any stale/launch-area IDs.
+        handled_survivor_ids: set = set()
+        if vision.send_cmd_sync("status"):
+            for pre in vision.snapshot_confirmed():
+                if "id" in pre:
+                    handled_survivor_ids.add(int(pre["id"]))
+        vision.start()
+
+        # 7. Navigate waypoints with multi-survivor detection, buzzer, hover/yaw & geotagging
         wp_idx = 0
         dwell_until = 0.0
         last_log = 0.0
 
         while wp_idx < len(explore_wps):
             tlm = mav.snapshot()
-            ok, guided_lost = check_guided_and_armed(tlm, guided_lost)
-            if not ok:
+            if not _check_safety(tlm):
                 return 1
 
-            vision.poll_if_due(0.5)
+            vision.poll_if_due(0.4)
             wp = explore_wps[wp_idx]
 
-            # Check for first human detection
-            if not person_handled and vision.first_survivor:
-                fs = vision.first_survivor
-                p_lat = float(fs["lat"])
-                p_lon = float(fs["lon"])
+            # Check for any new valid survivor along the path
+            candidate = _select_next_survivor(
+                vision.snapshot_confirmed(),
+                handled_survivor_ids,
+                takeoff_lat,
+                takeoff_lon,
+                args.launch_exclude_radius,
+                args.max_wp_dist,
+            )
+            if candidate is not None:
+                p_lat = float(candidate["lat"])
+                p_lon = float(candidate["lon"])
                 p_alt = wp.alt
-                p_id = fs.get("id", "?")
+                p_id = int(candidate["id"])
+                handled_survivor_ids.add(p_id)
+
                 print(
-                    f"\n[PERSON DETECTED] ID={p_id} marked at "
-                    f"({p_lat:.7f}, {p_lon:.7f}) -> diverting at alt={p_alt:.1f}m!"
+                    f"\n[PERSON DETECTED] ID={p_id} at ({p_lat:.7f}, {p_lon:.7f}) -> sounding buzzer!"
                 )
+                mav.play_tune()
 
-                # Divert to detected person coordinate
-                while True:
-                    tlm = mav.snapshot()
-                    ok, guided_lost = check_guided_and_armed(tlm, guided_lost)
-                    if not ok:
-                        return 1
-                    mav.goto(p_lat, p_lon, p_alt)
-                    d_person = haversine_m(tlm.lat, tlm.lon, p_lat, p_lon)
-                    if time.time() - last_log >= 1.0:
-                        last_log = time.time()
-                        print(f"[person-nav] Distance to person: {d_person:.1f} m")
-                    if d_person <= args.accept_radius:
-                        break
-                    time.sleep(0.1)
+                if not args.buzzer_only:
+                    print(
+                        f"[person-nav] Moving to survivor #{p_id} ({p_lat:.7f}, {p_lon:.7f}) at alt={p_alt:.1f}m..."
+                    )
+                    nav_deadline = time.time() + 45.0
+                    while time.time() < nav_deadline:
+                        tlm = mav.snapshot()
+                        if not _check_safety(tlm):
+                            return 1
+                        mav.goto(p_lat, p_lon, p_alt)
+                        d_person = haversine_m(tlm.lat, tlm.lon, p_lat, p_lon)
+                        if time.time() - last_log >= 1.0:
+                            last_log = time.time()
+                            print(f"[person-nav] Distance to survivor #{p_id}: {d_person:.1f} m")
+                        if d_person <= args.accept_radius:
+                            break
+                        time.sleep(0.1)
 
-                # Perform 360-degree yaw rotation
-                yaw_duration = 360.0 / max(5.0, args.yaw_rate)
+                    # Hover briefly over the survivor so downward camera centers and refines the EMA geotag
+                    if args.person_dwell > 0:
+                        print(f"[person-hover] Holding over survivor #{p_id} for {args.person_dwell:.1f}s...")
+                        hold_end = time.time() + args.person_dwell
+                        while time.time() < hold_end:
+                            tlm = mav.snapshot()
+                            if not _check_safety(tlm):
+                                return 1
+                            mav.goto(p_lat, p_lon, p_alt)
+                            vision.poll_if_due(0.3)
+                            time.sleep(0.1)
+
+                    # Optional 360-degree yaw rotation over the survivor
+                    if not args.no_yaw:
+                        yaw_duration = 360.0 / max(5.0, args.yaw_rate)
+                        print(
+                            f"[yaw-360] Rotating 360 deg over survivor #{p_id} "
+                            f"({args.yaw_rate:.0f} deg/s for {yaw_duration:.1f}s)..."
+                        )
+                        yaw_start = time.time()
+                        while True:
+                            tlm = mav.snapshot()
+                            if not _check_safety(tlm):
+                                return 1
+                            mav.goto_yaw_rate(p_lat, p_lon, p_alt, args.yaw_rate)
+                            vision.poll_if_due(0.3)
+                            if (time.time() - yaw_start) >= yaw_duration:
+                                break
+                            time.sleep(0.1)
+
+                    # Refresh refined geotag from vision after centering/yawing
+                    vision.send_cmd_sync("status")
+                    for s in vision.snapshot_confirmed():
+                        if int(s.get("id", -1)) == p_id and not s.get("using_defaults"):
+                            p_lat = float(s["lat"])
+                            p_lon = float(s["lon"])
+                            break
+
                 print(
-                    f"[yaw-360] Arrived at person coordinate -> rotating 360 deg "
-                    f"({args.yaw_rate:.0f} deg/s for {yaw_duration:.1f}s)..."
+                    f"[SURVIVOR GEOTAGGED] ID={p_id} exact=({p_lat:.7f}, {p_lon:.7f}) -> resuming WP {wp_idx + 1}!\n"
                 )
-                yaw_start = time.time()
-                while True:
-                    tlm = mav.snapshot()
-                    ok, guided_lost = check_guided_and_armed(tlm, guided_lost)
-                    if not ok:
-                        return 1
-                    mav.goto_yaw_rate(p_lat, p_lon, p_alt, args.yaw_rate)
-                    elapsed = time.time() - yaw_start
-                    if elapsed >= yaw_duration:
-                        break
-                    time.sleep(0.1)
-
-                print("[yaw-360] 360-degree yaw rotation complete -> resuming waypoints!\n")
-                person_handled = True
                 dwell_until = 0.0
                 continue
 
@@ -761,8 +907,7 @@ def run_mission(args: argparse.Namespace) -> int:
         settle_until = 0.0
         while True:
             tlm = mav.snapshot()
-            ok, guided_lost = check_guided_and_armed(tlm, guided_lost)
-            if not ok:
+            if not _check_safety(tlm):
                 return 1
             mav.goto(land_wp.lat, land_wp.lon, land_wp.alt)
             d_land = haversine_m(tlm.lat, tlm.lon, land_wp.lat, land_wp.lon)
@@ -771,8 +916,8 @@ def run_mission(args: argparse.Namespace) -> int:
                 print(f"[rtl] Distance to launch/land point: {d_land:.1f} m")
             if d_land <= args.accept_radius:
                 if settle_until == 0.0:
-                    settle_until = time.time() + 2.0
-                    print("[rtl] Arrived over landing point -> stabilizing for 2.0s before LAND...")
+                    settle_until = time.time() + 1.5
+                    print("[rtl] Arrived over landing point -> stabilizing for 1.5s before LAND...")
                 elif time.time() >= settle_until:
                     break
             else:
@@ -830,10 +975,21 @@ def parse_args() -> argparse.Namespace:
         help="MAVLink connection (e.g. udpin:127.0.0.1:14552 or /dev/ttyACM0)",
     )
     p.add_argument("--baud", type=int, default=115200, help="Serial baudrate if using USB/UART")
-    p.add_argument("--delay", type=int, default=10, help="Countdown seconds before launch (default 10)")
+    p.add_argument("--delay", type=int, default=5, help="Countdown seconds before launch (default 5)")
     p.add_argument("--accept-radius", type=float, default=2.5, help="Waypoint acceptance radius in m")
-    p.add_argument("--dwell", type=float, default=2.0, help="Waypoint dwell time in seconds")
-    p.add_argument("--yaw-rate", type=float, default=45.0, help="360-deg yaw rate in deg/s (default 45)")
+    p.add_argument("--dwell", type=float, default=0.5, help="Waypoint dwell time in seconds (default 0.5)")
+    p.add_argument("--person-dwell", type=float, default=1.5, help="Hover dwell over survivor to refine geotag (s)")
+    p.add_argument("--yaw-rate", type=float, default=60.0, help="360-deg yaw rate in deg/s (default 60)")
+    p.add_argument("--no-yaw", action="store_true", help="Skip 360-deg yaw over survivor (hover + buzzer + geotag only)")
+    p.add_argument("--buzzer-only", action="store_true", help="Sound buzzer and log survivor without pausing/diverting")
+    p.add_argument(
+        "--launch-exclude-radius",
+        type=float,
+        default=12.0,
+        help="Ignore detections within this radius (m) of takeoff spot so launch crew is not tagged (default 12)",
+    )
+    p.add_argument("--rtl-batt", type=int, default=20, help="In-flight low-battery %% threshold to trigger RTL (0 disables)")
+    p.add_argument("--rtl-volt", type=float, default=0.0, help="In-flight low-voltage (V) threshold to trigger RTL (0 disables)")
     p.add_argument("--vision-port", type=int, default=14560, help="pi_scout_runner UDP control port")
     p.add_argument("--min-sats", type=int, default=8, help="Minimum GPS satellites for prearm")
     p.add_argument("--max-hdop", type=float, default=2.0, help="Maximum GPS HDOP for prearm")

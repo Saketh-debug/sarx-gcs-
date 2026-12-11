@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SARX Ground Control Panel</title>
+  <title>SARX Ground Control &amp; Mission Planner</title>
   <style>
     :root {
       --bg: #0f1419; --card: #161d24; --border: #26313d;
@@ -11,119 +11,326 @@
       --green: #2ea043; --red: #da3633; --blue: #1f6feb; --amber: #d29922;
     }
     * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, sans-serif; }
-    body { margin: 0; padding: 20px; background: var(--bg); color: var(--text); }
-    .wrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 16px; }
+    body { margin: 0; padding: 18px; background: var(--bg); color: var(--text); }
+    .wrap { max-width: 1220px; margin: 0 auto; display: grid; gap: 14px; }
     .header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
-    .pills { display: flex; gap: 8px; flex-wrap: wrap; }
-    .pill { padding: 5px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; background: var(--card); border: 1px solid var(--border); }
+    .pills { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .pill { padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--card); border: 1px solid var(--border); }
     .ok { border-color: var(--green); color: #56d364; }
     .bad { border-color: var(--red); color: #f85149; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; display: grid; gap: 12px; }
-    h2 { margin: 0; font-size: 16px; }
+    .warn { border-color: var(--amber); color: #e3b341; }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+    .tab-btn { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 8px 16px; border-radius: 8px; font-weight: 600; cursor: pointer; }
+    .tab-btn.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .tab-pane { display: none; gap: 14px; }
+    .tab-pane.active { display: grid; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: grid; gap: 10px; align-content: start; }
+    h2 { margin: 0; font-size: 15px; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    button { border: 0; border-radius: 6px; padding: 9px 14px; font-weight: 600; cursor: pointer; color: #fff; background: var(--blue); }
+    button { border: 0; border-radius: 6px; padding: 8px 12px; font-weight: 600; cursor: pointer; color: #fff; background: var(--blue); font-size: 13px; }
     button.start { background: var(--green); }
     button.stop { background: var(--red); }
+    button.amber { background: #9e6a03; }
     button.secondary { background: #30363d; }
-    input[type="text"], input[type="file"] {
-      width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border);
-      background: #0d1117; color: var(--text);
+    button.sm { padding: 5px 9px; font-size: 12px; }
+    input[type="text"], input[type="number"], input[type="file"], select {
+      padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border);
+      background: #0d1117; color: var(--text); font-size: 13px;
     }
-    label { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
-    .consoles { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
-    .hud { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; }
+    .full { width: 100%; }
+    label { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+    .consoles { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; }
+    .hud { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 8px; }
     .metric { background: #0d1117; border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
     .metric .k { font-size: 11px; color: var(--muted); }
     .metric .v { font-size: 16px; font-weight: 700; color: #58a6ff; margin-top: 2px; }
     pre {
-      margin: 0; padding: 12px; height: 280px; overflow-y: auto; background: #0a0e12;
+      margin: 0; padding: 10px; height: 240px; overflow-y: auto; background: #0a0e12;
       border: 1px solid var(--border); border-radius: 8px; font-size: 12px; line-height: 1.45;
       color: #c9d1d9; white-space: pre-wrap;
     }
+    .map-grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; }
+    .planner-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 14px; }
+    @media (max-width: 900px) { .map-grid, .planner-grid { grid-template-columns: 1fr; } }
+    canvas.map { width: 100%; background: #0a0e12; border: 1px solid var(--border); border-radius: 8px; display: block; }
+    canvas#tacticalMap { height: 340px; }
+    canvas#plannerMap { height: 470px; cursor: crosshair; }
+    table.tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.tbl th, table.tbl td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    table.tbl th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--card); }
+    .badge { padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #1f2937; color: #56d364; }
+    .scroll-box { overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: #0d1117; }
+    .chip { background: #21262d; border: 1px solid var(--border); color: var(--text); padding: 4px 9px; border-radius: 999px; font-size: 12px; cursor: pointer; }
+    .chip:hover { border-color: #58a6ff; }
+    .progress-bar { width: 100%; height: 8px; background: #0d1117; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .progress-fill { height: 100%; width: 0%; background: var(--green); transition: width 0.2s; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="header">
-      <h1 style="margin:0;font-size:20px;">SARX Ground Control</h1>
+      <div class="row">
+        <h1 style="margin:0;font-size:20px;">SARX Ground Control</h1>
+        <span id="offlinePill" class="pill warn" style="display:none;">Offline Planner Mode</span>
+      </div>
       <div class="pills">
         <span id="fcPill" class="pill bad">Pixhawk: Offline</span>
         <span id="piPill" class="pill bad">Pi Bridge (192): Offline</span>
         <span class="pill">MP UDP: 14550</span>
+        <select id="modeSelect" aria-label="Flight Mode">
+          <option value="LOITER">LOITER</option>
+          <option value="GUIDED">GUIDED</option>
+          <option value="ALT_HOLD">ALT_HOLD</option>
+          <option value="RTL">RTL</option>
+          <option value="LAND">LAND</option>
+          <option value="STABILIZE">STABILIZE</option>
+          <option value="POSHOLD">POSHOLD</option>
+          <option value="BRAKE">BRAKE</option>
+        </select>
+        <button class="secondary sm" onclick="changeMode()">Set Mode</button>
+        <button class="stop sm" onclick="changeMode('RTL')">RTL Now</button>
       </div>
     </div>
 
-    <div class="grid">
-      <div class="card">
-        <h2>1. Video Pipeline (pi_scout_runner.py)</h2>
-        <div id="scoutStatus" style="font-weight:600;color:var(--muted);">Status: UNKNOWN</div>
-        <label><input type="checkbox" id="standbyChk" /> Launch with <code>--standby</code></label>
-        <div class="row">
-          <button class="start" onclick="sendCmd('run_video_pipeline')">Run Video Pipeline</button>
-          <button class="stop" onclick="sendCmd('stop_video')">Stop Video</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>2. Auto Flight (saketh.py)</h2>
-        <div id="missionStatus" style="font-weight:600;color:var(--muted);">Status: UNKNOWN</div>
-        <div>
-          <label for="kmlName">KML on Pi (leave blank for cricket_ground.kml):</label>
-          <input type="text" id="kmlName" placeholder="cricket_ground.kml" />
-        </div>
-        <div class="row">
-          <button class="start" onclick="sendCmd('auto_flight')">Auto Flight</button>
-          <button class="stop" onclick="sendCmd('stop_flight')">Stop Flight</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>3. Upload KML to Pi (Desktop/sgc/pi_scripts)</h2>
-        <input type="file" id="kmlFile" accept=".kml" />
-        <div class="row">
-          <button onclick="uploadKml()">Upload KML (zlib)</button>
-          <span id="kmlNote" style="font-size:13px;color:var(--muted);"></span>
-        </div>
-      </div>
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('tabFlight', this)">Flight &amp; Telemetry</button>
+      <button class="tab-btn" onclick="switchTab('tabPlanner', this)">Path Planner (Draw KML)</button>
+      <button class="tab-btn" onclick="switchTab('tabParams', this)">Full Parameter List</button>
     </div>
 
-    <div class="consoles">
+    <!-- TAB 1: FLIGHT & TELEMETRY -->
+    <div id="tabFlight" class="tab-pane active">
+      <div class="grid">
+        <div class="card">
+          <h2>1. Video Pipeline (pi_scout_runner.py)</h2>
+          <div id="scoutStatus" style="font-weight:600;color:var(--muted);">Status: UNKNOWN</div>
+          <label><input type="checkbox" id="standbyChk" /> Launch with <code>--standby</code></label>
+          <div class="row">
+            <button class="start" onclick="sendCmd('run_video_pipeline')">Run Video Pipeline</button>
+            <button class="stop" onclick="sendCmd('stop_video')">Stop Video</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>2. Auto Flight (saketh.py)</h2>
+          <div id="missionStatus" style="font-weight:600;color:var(--muted);">Status: UNKNOWN</div>
+          <div>
+            <label for="kmlName">KML on Pi (leave blank for cricket_ground.kml):</label>
+            <input type="text" id="kmlName" class="full" placeholder="cricket_ground.kml" />
+          </div>
+          <div class="row">
+            <button class="start" onclick="sendCmd('auto_flight')">Auto Flight</button>
+            <button class="stop" onclick="sendCmd('stop_flight')">Stop Flight</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>3. Upload KML to Pi (Desktop/sgc/pi_scripts)</h2>
+          <input type="file" id="kmlFile" class="full" accept=".kml" />
+          <div class="row">
+            <button onclick="uploadKml()">Upload KML (zlib)</button>
+            <span id="kmlNote" style="font-size:12px;color:var(--muted);"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="map-grid">
+        <div class="card">
+          <div class="row" style="justify-content:space-between;">
+            <h2>4. Live Tactical Map (Offline)</h2>
+            <span id="mapMeta" style="font-size:12px;color:var(--muted);">No GPS yet</span>
+          </div>
+          <canvas id="tacticalMap" class="map" width="660" height="340"></canvas>
+        </div>
+
+        <div class="card">
+          <div class="row" style="justify-content:space-between;">
+            <h2>5. Detected Survivors</h2>
+            <span id="survCountBadge" class="badge">0 found</span>
+          </div>
+          <div class="scroll-box" style="max-height:340px;">
+            <table class="tbl">
+              <thead>
+                <tr><th>ID</th><th>Lat</th><th>Lon</th><th>Conf</th><th>Status</th></tr>
+              </thead>
+              <tbody id="survTableBody">
+                <tr><td colspan="5" style="color:var(--muted);">Waiting for detections...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="consoles">
+        <div class="card">
+          <div class="row" style="justify-content:space-between;">
+            <h2>Video Pipeline Console</h2>
+            <button class="secondary sm" onclick="sendCmd('status')">Refresh Status</button>
+          </div>
+          <pre id="scoutLogs"></pre>
+        </div>
+
+        <div class="card">
+          <div class="row" style="justify-content:space-between;">
+            <h2>Auto Flight Console</h2>
+            <span id="bridgeNote" style="font-size:12px;color:var(--muted);"></span>
+          </div>
+          <pre id="missionLogs"></pre>
+        </div>
+      </div>
+
       <div class="card">
         <div class="row" style="justify-content:space-between;">
-          <h2>Video Pipeline Console</h2>
-          <button class="secondary" onclick="sendCmd('status')">Refresh Status</button>
+          <h2>Pixhawk Telemetry &amp; Messages</h2>
+          <span id="fcSummary" style="font-size:12px;color:#58a6ff;font-family:monospace;">Mode: ? | ?</span>
         </div>
-        <pre id="scoutLogs"></pre>
-      </div>
-
-      <div class="card">
-        <div class="row" style="justify-content:space-between;">
-          <h2>Auto Flight Console</h2>
-          <span id="bridgeNote" style="font-size:12px;color:var(--muted);"></span>
+        <div class="hud">
+          <div class="metric"><div class="k">Altitude (m)</div><div class="v" id="mAlt">--</div></div>
+          <div class="metric"><div class="k">GroundSpeed (m/s)</div><div class="v" id="mGspd">--</div></div>
+          <div class="metric"><div class="k">Dist to WP (m)</div><div class="v" id="mWpDist">--</div></div>
+          <div class="metric"><div class="k">Yaw (deg)</div><div class="v" id="mYaw">--</div></div>
+          <div class="metric"><div class="k">Vertical Speed (m/s)</div><div class="v" id="mClimb">--</div></div>
+          <div class="metric"><div class="k">DisttoMAV (m)</div><div class="v" id="mDistMav">--</div></div>
         </div>
-        <pre id="missionLogs"></pre>
+        <pre id="pixhawkLogs" style="height:170px;"></pre>
       </div>
     </div>
 
-    <div class="card">
-      <div class="row" style="justify-content:space-between;">
-        <h2>Pixhawk Telemetry &amp; Messages</h2>
-        <span id="fcSummary" style="font-size:12px;color:#58a6ff;font-family:monospace;">Mode: ? | ?</span>
+    <!-- TAB 2: PATH PLANNER -->
+    <div id="tabPlanner" class="tab-pane">
+      <div class="planner-grid">
+        <div class="card">
+          <div class="row" style="justify-content:space-between;">
+            <h2>Interactive Flight Path Planner</h2>
+            <div class="row">
+              <button id="btnToolAdd" class="sm" onclick="setPlannerTool('add')">Click: Add WP</button>
+              <button id="btnToolPan" class="secondary sm" onclick="setPlannerTool('pan')">Drag: Pan</button>
+              <button class="secondary sm" onclick="zoomPlanner(1)">+</button>
+              <button class="secondary sm" onclick="zoomPlanner(-1)">-</button>
+              <select id="mapLayer" onchange="drawPlanner()" aria-label="Map Layer">
+                <option value="esri">ESRI Satellite</option>
+                <option value="osm">OSM Streets</option>
+                <option value="grid">Grid Only (Offline)</option>
+              </select>
+            </div>
+          </div>
+          <canvas id="plannerMap" class="map" width="740" height="470"></canvas>
+          <div class="row" style="justify-content:space-between;font-size:12px;color:var(--muted);">
+            <span id="plannerCursor">Click canvas to add waypoints (Right-click or drag in Pan mode to move, wheel to zoom)</span>
+            <span id="plannerPathStats">0 WPs | 0 m | ~0.0 min @ 5 m/s</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Plan Settings &amp; Survey Grid</h2>
+          <div class="row">
+            <button class="secondary sm" onclick="centerPlannerOnDrone()">Center Drone/Home</button>
+            <button class="secondary sm" onclick="loadCurrentKmlIntoPlanner()">Load Active KML</button>
+            <button class="secondary sm" onclick="jumpToLatLon()">Go To Lat/Lon</button>
+          </div>
+          <div class="row">
+            <label>Center Lat <input type="number" id="planCenterLat" step="0.00001" value="17.51953" style="width:110px;" /></label>
+            <label>Lon <input type="number" id="planCenterLon" step="0.00001" value="78.36656" style="width:110px;" /></label>
+          </div>
+          <div class="row" style="border-top:1px solid var(--border);padding-top:8px;">
+            <label>Alt (m) <input type="number" id="planAlt" step="1" min="2" max="120" value="15" style="width:65px;" /></label>
+            <label>Width (m) <input type="number" id="gridW" step="5" min="10" max="500" value="80" style="width:65px;" /></label>
+            <label>Height (m) <input type="number" id="gridH" step="5" min="10" max="500" value="60" style="width:65px;" /></label>
+            <label>Spacing (m) <input type="number" id="gridSpace" step="2" min="5" max="80" value="20" style="width:65px;" /></label>
+            <button class="amber sm" onclick="generateLawnmower()">Generate Lawnmower Grid</button>
+          </div>
+
+          <div class="scroll-box" style="max-height:220px;">
+            <table class="tbl">
+              <thead><tr><th>#</th><th>Lat</th><th>Lon</th><th>Alt</th><th>Actions</th></tr></thead>
+              <tbody id="plannerWpBody">
+                <tr><td colspan="5" style="color:var(--muted);">No waypoints yet. Click the map or generate a grid.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="row">
+            <button class="secondary sm" onclick="undoPlannerWp()">Undo</button>
+            <button class="stop sm" onclick="clearPlannerWps()">Clear</button>
+            <input type="text" id="planFilename" value="mission_plan.kml" style="flex:1;min-width:130px;" />
+          </div>
+          <div class="row">
+            <button class="start" onclick="savePlanKml(true)">Save &amp; Upload KML to Pi</button>
+            <button class="secondary" onclick="savePlanKml(false)">Save Locally</button>
+            <button class="secondary" onclick="downloadPlannerKml()">Download .kml</button>
+          </div>
+          <div id="planSaveNote" style="font-size:12px;color:var(--muted);"></div>
+        </div>
       </div>
-      <div class="hud">
-        <div class="metric"><div class="k">Altitude (m)</div><div class="v" id="mAlt">--</div></div>
-        <div class="metric"><div class="k">GroundSpeed (m/s)</div><div class="v" id="mGspd">--</div></div>
-        <div class="metric"><div class="k">Dist to WP (m)</div><div class="v" id="mWpDist">--</div></div>
-        <div class="metric"><div class="k">Yaw (deg)</div><div class="v" id="mYaw">--</div></div>
-        <div class="metric"><div class="k">Vertical Speed (m/s)</div><div class="v" id="mClimb">--</div></div>
-        <div class="metric"><div class="k">DisttoMAV (m)</div><div class="v" id="mDistMav">--</div></div>
+    </div>
+
+    <!-- TAB 3: PARAMETERS -->
+    <div id="tabParams" class="tab-pane">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <h2>Pixhawk Full Parameter List</h2>
+            <span id="paramSyncLabel" style="font-size:12px;color:var(--muted);">Not fetched yet (connect ESP32 + click Fetch All Params)</span>
+          </div>
+          <div class="row">
+            <button class="start" onclick="fetchAllParams()">Fetch All Params</button>
+            <button class="secondary" onclick="fillMissingParams()">Fill Missing</button>
+            <button class="secondary" onclick="loadParamTable()">Refresh View</button>
+          </div>
+        </div>
+        <div class="progress-bar"><div id="paramProgressFill" class="progress-fill"></div></div>
+        <div class="row">
+          <input type="text" id="paramSearch" placeholder="Search params (e.g. BATT, FENCE, RTL_ALT, WPNAV, GPS)..." style="flex:1;min-width:220px;" oninput="loadParamTable()" />
+          <span class="chip" onclick="filterChip('')">All</span>
+          <span class="chip" onclick="filterChip('BATT_')">BATT_</span>
+          <span class="chip" onclick="filterChip('FENCE_')">FENCE_</span>
+          <span class="chip" onclick="filterChip('RTL_')">RTL_</span>
+          <span class="chip" onclick="filterChip('WPNAV_')">WPNAV_</span>
+          <span class="chip" onclick="filterChip('GPS')">GPS</span>
+          <span class="chip" onclick="filterChip('EK3_')">EK3_</span>
+        </div>
+        <div class="scroll-box" style="max-height:480px;">
+          <table class="tbl">
+            <thead>
+              <tr><th>Param Name</th><th>Value</th><th>Type</th><th>New Value</th><th>Write</th><th>Status</th></tr>
+            </thead>
+            <tbody id="paramTableBody">
+              <tr><td colspan="6" style="color:var(--muted);">Click "Fetch All Params" while connected to the Pixhawk to inspect &amp; edit parameters.</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <pre id="pixhawkLogs" style="height:200px;"></pre>
     </div>
   </div>
 
   <script>
+    let latestState = {};
+    let plannerTool = 'add';
+    let plannerWps = [];
+    let plannerZoom = 17;
+    let plannerCenter = { lat: 17.51953, lon: 78.36656 };
+    let isDragging = false;
+    let dragStart = null;
+    let didDragMove = false;
+    let lastCursorLatLon = null;
+    const tileCache = new Map();
+
+    function switchTab(id, btn) {
+      document.querySelectorAll('.tab-pane').forEach(el => el.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+      document.getElementById(id).classList.add('active');
+      if (btn) btn.classList.add('active');
+      if (id === 'tabPlanner') {
+        if (!plannerWps.length && (latestState.kml_waypoints || []).length) {
+          loadCurrentKmlIntoPlanner();
+        } else {
+          drawPlanner();
+        }
+      }
+      if (id === 'tabParams') loadParamTable();
+    }
+
     async function sendCmd(action) {
       const payload = {
         action,
@@ -131,9 +338,20 @@
         kml: document.getElementById('kmlName').value.trim(),
       };
       const res = await fetch('/api/cmd', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!data.ok) alert(data.msg);
+      pollState();
+    }
+
+    async function changeMode(explicitMode) {
+      const mode = explicitMode || document.getElementById('modeSelect').value;
+      if (explicitMode && !confirm(`Command drone to ${explicitMode} immediately?`)) return;
+      const res = await fetch('/api/mode', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
       });
       const data = await res.json();
       if (!data.ok) alert(data.msg);
@@ -149,18 +367,14 @@
       let bin = '';
       for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
       const b64 = btoa(bin);
-
       document.getElementById('kmlNote').textContent = 'Uploading...';
       const res = await fetch('/api/upload_kml', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filename: file.name, content_b64: b64 }),
       });
       const data = await res.json();
       document.getElementById('kmlNote').textContent = data.msg;
-      if (data.ok) {
-        document.getElementById('kmlName').value = file.name;
-      }
+      if (data.ok) document.getElementById('kmlName').value = file.name;
       pollState();
     }
 
@@ -168,7 +382,9 @@
       try {
         const res = await fetch('/api/state');
         const st = await res.json();
+        latestState = st;
 
+        document.getElementById('offlinePill').style.display = st.offline ? 'inline-block' : 'none';
         const fc = document.getElementById('fcPill');
         fc.textContent = st.fc_online ? 'Pixhawk: Online' : 'Pixhawk: Offline';
         fc.className = 'pill ' + (st.fc_online ? 'ok' : 'bad');
@@ -199,9 +415,7 @@
         msLogEl.scrollTop = msLogEl.scrollHeight;
 
         const allLogs = st.logs || [];
-        if (allLogs.length) {
-          document.getElementById('bridgeNote').textContent = allLogs[allLogs.length - 1];
-        }
+        if (allLogs.length) document.getElementById('bridgeNote').textContent = allLogs[allLogs.length - 1];
 
         const t = st.fc_telem || {};
         if (Object.keys(t).length) {
@@ -219,7 +433,555 @@
         const pxLogEl = document.getElementById('pixhawkLogs');
         pxLogEl.textContent = (st.pixhawk_logs || []).join('\n');
         pxLogEl.scrollTop = pxLogEl.scrollHeight;
+
+        const ps = st.param_summary || {};
+        if (ps.total > 0 || ps.syncing) {
+          const pct = ps.total > 0 ? Math.min(100, Math.round(100 * ps.received / ps.total)) : 0;
+          document.getElementById('paramProgressFill').style.width = `${pct}%`;
+          document.getElementById('paramSyncLabel').textContent =
+            `${ps.syncing ? 'Syncing...' : 'Synced'} ${ps.received} / ${ps.total || '?'} params`;
+          if (document.getElementById('tabParams').classList.contains('active') && ps.syncing) {
+            loadParamTable();
+          }
+        }
+
+        renderSurvivors(st.detected_survivors || []);
+        renderTacticalMap(st);
+        if (document.getElementById('tabPlanner').classList.contains('active')) drawPlanner();
       } catch (e) {}
+    }
+
+    function renderSurvivors(list) {
+      document.getElementById('survCountBadge').textContent = `${list.length} found`;
+      const tbody = document.getElementById('survTableBody');
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted);">Waiting for detections...</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list.map(s => `
+        <tr>
+          <td><b>#${s.id}</b></td>
+          <td><code>${Number(s.lat).toFixed(6)}</code></td>
+          <td><code>${Number(s.lon).toFixed(6)}</code></td>
+          <td>${s.conf != null ? Number(s.conf).toFixed(2) : '--'}</td>
+          <td><span class="badge">${s.status || 'CONFIRMED'}</span></td>
+        </tr>
+      `).join('');
+    }
+
+    function renderTacticalMap(st) {
+      const canvas = document.getElementById('tacticalMap');
+      const ctx = canvas.getContext('2d');
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+
+      const pts = [];
+      const wps = st.kml_waypoints || [];
+      const trail = st.drone_trail || [];
+      const survs = st.detected_survivors || [];
+      const t = st.fc_telem || {};
+      const home = st.home || {};
+
+      wps.forEach(w => pts.push([w.lat, w.lon]));
+      trail.forEach(p => pts.push([p[0], p[1]]));
+      survs.forEach(s => pts.push([s.lat, s.lon]));
+      if (t.lat && t.lon) pts.push([t.lat, t.lon]);
+      if (home.lat && home.lon) pts.push([home.lat, home.lon]);
+
+      if (!pts.length) {
+        document.getElementById('mapMeta').textContent = 'Waiting for KML or GPS fix...';
+        ctx.fillStyle = '#8b949e'; ctx.font = '13px system-ui';
+        ctx.fillText('Upload or draw a KML or connect Pixhawk GPS to view map', 24, H / 2);
+        return;
+      }
+
+      const refLat = pts[0][0], refLon = pts[0][1];
+      const mPerLat = 111132.0;
+      const mPerLon = 111320.0 * Math.cos(refLat * Math.PI / 180.0);
+      const toXY = (lat, lon) => [(lon - refLon) * mPerLon, (lat - refLat) * mPerLat];
+
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      pts.forEach(([la, lo]) => {
+        const [x, y] = toXY(la, lo);
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+      });
+      minX -= 12; maxX += 12; minY -= 12; maxY += 12;
+      const span = Math.max(25, maxX - minX, maxY - minY);
+      const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+      const scale = Math.min((W - 40) / span, (H - 40) / span);
+      const proj = (lat, lon) => {
+        const [x, y] = toXY(lat, lon);
+        return [W / 2 + (x - cx) * scale, H / 2 - (y - cy) * scale];
+      };
+
+      ctx.strokeStyle = '#1b232c'; ctx.lineWidth = 1;
+      for (let gx = 40; gx < W; gx += 60) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H); ctx.stroke(); }
+      for (let gy = 40; gy < H; gy += 60) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke(); }
+
+      if (wps.length) {
+        ctx.strokeStyle = '#388bfd'; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        wps.forEach((w, i) => {
+          const [px, py] = proj(w.lat, w.lon);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        });
+        ctx.stroke(); ctx.setLineDash([]);
+        wps.forEach(w => {
+          const [px, py] = proj(w.lat, w.lon);
+          ctx.fillStyle = '#58a6ff'; ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill();
+          ctx.font = '11px monospace'; ctx.fillText(w.name, px + 6, py - 4);
+        });
+      }
+
+      if (trail.length > 1) {
+        ctx.strokeStyle = '#3fb950'; ctx.lineWidth = 2; ctx.beginPath();
+        trail.forEach((p, i) => {
+          const [px, py] = proj(p[0], p[1]);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+      }
+
+      if (home.lat && home.lon) {
+        const [hx, hy] = proj(home.lat, home.lon);
+        ctx.fillStyle = '#d29922'; ctx.fillRect(hx - 5, hy - 5, 10, 10);
+        ctx.font = 'bold 11px monospace'; ctx.fillText('H', hx + 8, hy + 4);
+      }
+
+      survs.forEach(s => {
+        const [sx, sy] = proj(s.lat, s.lon);
+        ctx.fillStyle = '#f85149'; ctx.beginPath(); ctx.arc(sx, sy, 6, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+        ctx.fillStyle = '#ffa198'; ctx.font = 'bold 11px monospace';
+        ctx.fillText(`S#${s.id}`, sx + 8, sy + 4);
+      });
+
+      if (t.lat && t.lon) {
+        const [dx, dy] = proj(t.lat, t.lon);
+        const rad = ((t.yaw || 0) - 90) * Math.PI / 180.0;
+        ctx.save(); ctx.translate(dx, dy); ctx.rotate(rad);
+        ctx.fillStyle = '#56d364'; ctx.beginPath();
+        ctx.moveTo(11, 0); ctx.lineTo(-7, -6); ctx.lineTo(-4, 0); ctx.lineTo(-7, 6);
+        ctx.closePath(); ctx.fill(); ctx.restore();
+      }
+
+      const kmlTxt = st.kml_name ? `KML: ${st.kml_name}` : 'No KML';
+      const gpsTxt = (t.lat && t.lon) ? `Drone: ${Number(t.lat).toFixed(6)}, ${Number(t.lon).toFixed(6)}` : 'No GPS';
+      document.getElementById('mapMeta').textContent = `${kmlTxt} | ${gpsTxt}`;
+    }
+
+    // --- Interactive Path Planner (Web Mercator + Offline Grid Fallback) ---
+    function latLonToWorldPx(lat, lon, z) {
+      const s = 256 * Math.pow(2, z);
+      const x = ((lon + 180) / 360) * s;
+      const sinLat = Math.sin(Math.max(-85, Math.min(85, lat)) * Math.PI / 180);
+      const y = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * s;
+      return [x, y];
+    }
+
+    function worldPxToLatLon(x, y, z) {
+      const s = 256 * Math.pow(2, z);
+      const lon = (x / s) * 360 - 180;
+      const n = Math.PI - (2 * Math.PI * y) / s;
+      const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+      return [lat, lon];
+    }
+
+    function setPlannerTool(tool) {
+      plannerTool = tool;
+      document.getElementById('btnToolAdd').className = tool === 'add' ? 'sm' : 'secondary sm';
+      document.getElementById('btnToolPan').className = tool === 'pan' ? 'sm' : 'secondary sm';
+      document.getElementById('plannerMap').style.cursor = tool === 'pan' ? 'grab' : 'crosshair';
+    }
+
+    function zoomPlanner(delta) {
+      plannerZoom = Math.max(2, Math.min(20, plannerZoom + delta));
+      drawPlanner();
+    }
+
+    function jumpToLatLon() {
+      const lat = parseFloat(document.getElementById('planCenterLat').value);
+      const lon = parseFloat(document.getElementById('planCenterLon').value);
+      if (Number.isFinite(lat) && Number.isFinite(lon)) {
+        plannerCenter = { lat, lon };
+        drawPlanner();
+      }
+    }
+
+    function centerPlannerOnDrone() {
+      const t = latestState.fc_telem || {};
+      const home = latestState.home || {};
+      const lat = t.lat || home.lat;
+      const lon = t.lon || home.lon;
+      if (lat && lon) {
+        plannerCenter = { lat, lon };
+        document.getElementById('planCenterLat').value = lat.toFixed(6);
+        document.getElementById('planCenterLon').value = lon.toFixed(6);
+        drawPlanner();
+      } else {
+        alert('No drone/home GPS yet. Enter Center Lat/Lon manually.');
+      }
+    }
+
+    function loadCurrentKmlIntoPlanner() {
+      const wps = latestState.kml_waypoints || [];
+      if (!wps.length) return;
+      const defAlt = parseFloat(document.getElementById('planAlt').value) || 15;
+      plannerWps = wps.map(w => ({ lat: Number(w.lat), lon: Number(w.lon), alt: Number(w.alt || defAlt) }));
+      plannerCenter = { lat: plannerWps[0].lat, lon: plannerWps[0].lon };
+      document.getElementById('planCenterLat').value = plannerCenter.lat.toFixed(6);
+      document.getElementById('planCenterLon').value = plannerCenter.lon.toFixed(6);
+      if (latestState.kml_name) document.getElementById('planFilename').value = latestState.kml_name;
+      renderPlannerTable();
+      drawPlanner();
+    }
+
+    function generateLawnmower() {
+      const cLat = parseFloat(document.getElementById('planCenterLat').value) || plannerCenter.lat;
+      const cLon = parseFloat(document.getElementById('planCenterLon').value) || plannerCenter.lon;
+      const w = Math.max(10, parseFloat(document.getElementById('gridW').value) || 80);
+      const h = Math.max(10, parseFloat(document.getElementById('gridH').value) || 60);
+      const sp = Math.max(5, parseFloat(document.getElementById('gridSpace').value) || 20);
+      const alt = Math.max(2, parseFloat(document.getElementById('planAlt').value) || 15);
+
+      const mPerLat = 111132.0;
+      const mPerLon = 111320.0 * Math.cos(cLat * Math.PI / 180.0);
+      const rows = Math.max(2, Math.floor(h / sp) + 1);
+      const halfW = w / 2, halfH = h / 2;
+      plannerWps = [];
+      for (let i = 0; i < rows; i++) {
+        const yM = -halfH + (i * h) / (rows - 1);
+        const x1 = i % 2 === 0 ? -halfW : halfW;
+        const x2 = i % 2 === 0 ? halfW : -halfW;
+        plannerWps.push({ lat: cLat + yM / mPerLat, lon: cLon + x1 / mPerLon, alt });
+        plannerWps.push({ lat: cLat + yM / mPerLat, lon: cLon + x2 / mPerLon, alt });
+      }
+      plannerCenter = { lat: cLat, lon: cLon };
+      renderPlannerTable();
+      drawPlanner();
+    }
+
+    function haversineM(a, b) {
+      const R = 6371000, r = Math.PI / 180;
+      const dp = (b.lat - a.lat) * r, dl = (b.lon - a.lon) * r;
+      const s = Math.sin(dp / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dl / 2) ** 2;
+      return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
+    }
+
+    function renderPlannerTable() {
+      const body = document.getElementById('plannerWpBody');
+      const alt = Math.max(2, parseFloat(document.getElementById('planAlt').value) || 15);
+      // IMX219 ~62.2 deg HFOV x 48.8 deg VFOV at -90 deg nadir
+      const swathW = (2 * alt * Math.tan(31.1 * Math.PI / 180)).toFixed(1);
+      const swathH = (2 * alt * Math.tan(24.4 * Math.PI / 180)).toFixed(1);
+      if (!plannerWps.length) {
+        body.innerHTML = '<tr><td colspan="5" style="color:var(--muted);">No waypoints yet. Click the map or generate a grid.</td></tr>';
+        document.getElementById('plannerPathStats').textContent = `0 WPs | 0 m | ~0.0 min | Cam swath @${alt}m: ${swathW}×${swathH}m`;
+        return;
+      }
+      let dist = 0;
+      for (let i = 1; i < plannerWps.length; i++) dist += haversineM(plannerWps[i - 1], plannerWps[i]);
+      const mins = dist / (5.0 * 60.0);
+      const statEl = document.getElementById('plannerPathStats');
+      statEl.textContent = `${plannerWps.length} WPs | ${dist.toFixed(0)} m | ~${mins.toFixed(1)} min @ 5 m/s | Swath: ${swathW}×${swathH}m`;
+      statEl.style.color = mins > 6.5 ? '#f85149' : '#8b949e';
+
+      body.innerHTML = plannerWps.map((w, idx) => `
+        <tr>
+          <td><b>${idx + 1}</b></td>
+          <td><input type="number" step="0.000001" value="${w.lat.toFixed(6)}" style="width:92px;" onchange="updateWp(${idx},'lat',this.value)" /></td>
+          <td><input type="number" step="0.000001" value="${w.lon.toFixed(6)}" style="width:92px;" onchange="updateWp(${idx},'lon',this.value)" /></td>
+          <td><input type="number" step="1" value="${w.alt}" style="width:52px;" onchange="updateWp(${idx},'alt',this.value)" /></td>
+          <td>
+            <button class="secondary sm" onclick="moveWp(${idx},-1)">↑</button>
+            <button class="secondary sm" onclick="moveWp(${idx},1)">↓</button>
+            <button class="stop sm" onclick="delWp(${idx})">×</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function updateWp(idx, k, val) { const n = parseFloat(val); if (Number.isFinite(n)) { plannerWps[idx][k] = n; renderPlannerTable(); drawPlanner(); } }
+    function moveWp(idx, d) {
+      const ni = idx + d;
+      if (ni < 0 || ni >= plannerWps.length) return;
+      [plannerWps[idx], plannerWps[ni]] = [plannerWps[ni], plannerWps[idx]];
+      renderPlannerTable(); drawPlanner();
+    }
+    function delWp(idx) { plannerWps.splice(idx, 1); renderPlannerTable(); drawPlanner(); }
+    function undoPlannerWp() { plannerWps.pop(); renderPlannerTable(); drawPlanner(); }
+    function clearPlannerWps() { plannerWps = []; renderPlannerTable(); drawPlanner(); }
+
+    function drawPlanner() {
+      const canvas = document.getElementById('plannerMap');
+      const ctx = canvas.getContext('2d');
+      const W = canvas.width, H = canvas.height;
+      ctx.fillStyle = '#0a0e12';
+      ctx.fillRect(0, 0, W, H);
+
+      const [cx, cy] = latLonToWorldPx(plannerCenter.lat, plannerCenter.lon, plannerZoom);
+      const topLeftX = cx - W / 2, topLeftY = cy - H / 2;
+
+      const layer = document.getElementById('mapLayer').value;
+      if (layer !== 'grid') {
+        // Clamp tile zoom to provider's max reliable zoom (18 for ESRI, 19 for OSM) and over-zoom cleanly
+        const maxProvZ = layer === 'osm' ? 19 : 18;
+        const tileZ = Math.min(plannerZoom, maxProvZ);
+        const zoomScale = Math.pow(2, plannerZoom - tileZ);
+        const tilePx = 256 * zoomScale;
+        const maxT = Math.pow(2, tileZ);
+        const tx0 = Math.floor(topLeftX / tilePx), tx1 = Math.floor((topLeftX + W) / tilePx);
+        const ty0 = Math.floor(topLeftY / tilePx), ty1 = Math.floor((topLeftY + H) / tilePx);
+
+        for (let tx = tx0; tx <= tx1; tx++) {
+          for (let ty = ty0; ty <= ty1; ty++) {
+            if (ty < 0 || ty >= maxT) continue;
+            const ntx = ((tx % maxT) + maxT) % maxT;
+            const url = layer === 'osm'
+              ? `https://tile.openstreetmap.org/${tileZ}/${ntx}/${ty}.png`
+              : `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${tileZ}/${ty}/${ntx}`;
+            let entry = tileCache.get(url);
+            if (!entry) {
+              const img = new Image();
+              img.crossOrigin = 'anonymous';
+              entry = { img, loaded: false, failed: false };
+              img.onload = () => { entry.loaded = true; drawPlanner(); };
+              img.onerror = () => { entry.failed = true; };
+              img.src = url;
+              tileCache.set(url, entry);
+            }
+            if (entry.loaded) {
+              ctx.drawImage(entry.img, tx * tilePx - topLeftX, ty * tilePx - topLeftY, tilePx + 0.5, tilePx + 0.5);
+            }
+          }
+        }
+      }
+
+      // Subtle tactical grid overlay
+      ctx.strokeStyle = 'rgba(255,255,255,0.08)'; ctx.lineWidth = 1;
+      for (let gx = 40; gx < W; gx += 60) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H); ctx.stroke(); }
+      for (let gy = 40; gy < H; gy += 60) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke(); }
+
+      const proj = (lat, lon) => {
+        const [wx, wy] = latLonToWorldPx(lat, lon, plannerZoom);
+        return [wx - topLeftX, wy - topLeftY];
+      };
+
+      // Planned path + leg distances
+      if (plannerWps.length) {
+        ctx.strokeStyle = '#ffbe0b'; ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        plannerWps.forEach((w, i) => {
+          const [px, py] = proj(w.lat, w.lon);
+          if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+
+        // Leg distance badges
+        ctx.font = 'bold 11px monospace';
+        for (let i = 1; i < plannerWps.length; i++) {
+          const [x1, y1] = proj(plannerWps[i - 1].lat, plannerWps[i - 1].lon);
+          const [x2, y2] = proj(plannerWps[i].lat, plannerWps[i].lon);
+          const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+          const legM = haversineM(plannerWps[i - 1], plannerWps[i]);
+          const lbl = legM >= 1000 ? `${(legM / 1000).toFixed(2)}km` : `${legM.toFixed(0)}m`;
+          const tw = ctx.measureText(lbl).width + 8;
+          ctx.fillStyle = 'rgba(13,17,23,0.82)';
+          ctx.fillRect(mx - tw / 2, my - 9, tw, 16);
+          ctx.fillStyle = '#ffbe0b';
+          ctx.fillText(lbl, mx - tw / 2 + 4, my + 3);
+        }
+
+        // Live preview segment to cursor
+        if (plannerTool === 'add' && lastCursorLatLon) {
+          const lastWp = plannerWps[plannerWps.length - 1];
+          const [lx, ly] = proj(lastWp.lat, lastWp.lon);
+          const [cxp, cyp] = proj(lastCursorLatLon[0], lastCursorLatLon[1]);
+          const dNext = haversineM(lastWp, { lat: lastCursorLatLon[0], lon: lastCursorLatLon[1] });
+          ctx.save();
+          ctx.strokeStyle = 'rgba(255,190,11,0.65)'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 5]);
+          ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(cxp, cyp); ctx.stroke();
+          ctx.restore();
+          const pLbl = dNext >= 1000 ? `+${(dNext / 1000).toFixed(2)}km` : `+${dNext.toFixed(0)}m`;
+          ctx.fillStyle = 'rgba(13,17,23,0.85)';
+          ctx.fillRect(cxp + 10, cyp - 18, ctx.measureText(pLbl).width + 8, 16);
+          ctx.fillStyle = '#ffd166'; ctx.fillText(pLbl, cxp + 14, cyp - 6);
+        }
+
+        plannerWps.forEach((w, i) => {
+          const [px, py] = proj(w.lat, w.lon);
+          ctx.fillStyle = i === 0 ? '#2ea043' : '#1f6feb';
+          ctx.beginPath(); ctx.arc(px, py, 7, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+          ctx.fillStyle = '#fff'; ctx.font = 'bold 11px monospace';
+          ctx.fillText(String(i + 1), px + 9, py + 4);
+        });
+      }
+
+      const t = latestState.fc_telem || {};
+      if (t.lat && t.lon) {
+        const [dx, dy] = proj(t.lat, t.lon);
+        ctx.fillStyle = '#56d364'; ctx.beginPath(); ctx.arc(dx, dy, 6, 0, Math.PI * 2); ctx.fill();
+      }
+
+      // Ground scale bar (bottom-left)
+      const metersPerPx = (156543.03392 * Math.cos(plannerCenter.lat * Math.PI / 180)) / Math.pow(2, plannerZoom);
+      const niceSteps = [5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 50000, 100000, 500000];
+      let barM = niceSteps[0];
+      for (const s of niceSteps) {
+        if (s / metersPerPx <= 140) barM = s;
+      }
+      const barPx = barM / metersPerPx;
+      const barLbl = barM >= 1000 ? `${barM / 1000} km` : `${barM} m`;
+      ctx.fillStyle = 'rgba(13,17,23,0.82)';
+      ctx.fillRect(12, H - 34, Math.max(barPx + 18, 66), 24);
+      ctx.strokeStyle = '#e6edf3'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(20, H - 17); ctx.lineTo(20, H - 13);
+      ctx.lineTo(20 + barPx, H - 13); ctx.lineTo(20 + barPx, H - 17);
+      ctx.stroke();
+      ctx.fillStyle = '#e6edf3'; ctx.font = 'bold 11px monospace';
+      ctx.fillText(barLbl, 20, H - 20);
+    }
+
+    (function initPlannerCanvas() {
+      const canvas = document.getElementById('plannerMap');
+      canvas.addEventListener('contextmenu', e => e.preventDefault());
+      canvas.addEventListener('mousedown', e => {
+        isDragging = true; didDragMove = false;
+        dragStart = { x: e.clientX, y: e.clientY, center: { ...plannerCenter }, button: e.button };
+      });
+      window.addEventListener('mousemove', e => {
+        const rect = canvas.getBoundingClientRect();
+        if (e.target === canvas) {
+          const mx = (e.clientX - rect.left) * (canvas.width / rect.width);
+          const my = (e.clientY - rect.top) * (canvas.height / rect.height);
+          const [cx, cy] = latLonToWorldPx(plannerCenter.lat, plannerCenter.lon, plannerZoom);
+          const [lat, lon] = worldPxToLatLon(cx - canvas.width / 2 + mx, cy - canvas.height / 2 + my, plannerZoom);
+          lastCursorLatLon = [lat, lon];
+          document.getElementById('plannerCursor').textContent = `Cursor: ${lat.toFixed(6)}, ${lon.toFixed(6)} | Zoom ${plannerZoom}`;
+          if (!isDragging && plannerWps.length && plannerTool === 'add') drawPlanner();
+        } else {
+          lastCursorLatLon = null;
+        }
+        if (!isDragging || !dragStart) return;
+        const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y;
+        if (Math.hypot(dx, dy) > 4) didDragMove = true;
+        if (plannerTool === 'pan' || dragStart.button === 2 || e.shiftKey || didDragMove) {
+          const [cx, cy] = latLonToWorldPx(dragStart.center.lat, dragStart.center.lon, plannerZoom);
+          const scaleX = canvas.width / rect.width, scaleY = canvas.height / rect.height;
+          const [nLat, nLon] = worldPxToLatLon(cx - dx * scaleX, cy - dy * scaleY, plannerZoom);
+          plannerCenter = { lat: nLat, lon: nLon };
+          document.getElementById('planCenterLat').value = nLat.toFixed(6);
+          document.getElementById('planCenterLon').value = nLon.toFixed(6);
+          drawPlanner();
+        }
+      });
+      window.addEventListener('mouseup', e => {
+        if (isDragging && !didDragMove && e.target === canvas && e.button === 0 && plannerTool === 'add') {
+          const rect = canvas.getBoundingClientRect();
+          const mx = (e.clientX - rect.left) * (canvas.width / rect.width);
+          const my = (e.clientY - rect.top) * (canvas.height / rect.height);
+          const [cx, cy] = latLonToWorldPx(plannerCenter.lat, plannerCenter.lon, plannerZoom);
+          const [lat, lon] = worldPxToLatLon(cx - canvas.width / 2 + mx, cy - canvas.height / 2 + my, plannerZoom);
+          const alt = parseFloat(document.getElementById('planAlt').value) || 15;
+          plannerWps.push({ lat, lon, alt });
+          renderPlannerTable();
+          drawPlanner();
+        }
+        isDragging = false; dragStart = null;
+      });
+      canvas.addEventListener('wheel', e => {
+        e.preventDefault();
+        zoomPlanner(e.deltaY < 0 ? 1 : -1);
+      }, { passive: false });
+    })();
+
+    async function savePlanKml(uploadToPi) {
+      if (!plannerWps.length) { alert('Add at least one waypoint first.'); return; }
+      const fname = document.getElementById('planFilename').value.trim() || 'mission_plan.kml';
+      const alt = parseFloat(document.getElementById('planAlt').value) || 15;
+      document.getElementById('planSaveNote').textContent = uploadToPi ? 'Saving & uploading to Pi...' : 'Saving locally...';
+      const res = await fetch('/api/plan_kml', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: fname, waypoints: plannerWps, alt, upload: uploadToPi }),
+      });
+      const data = await res.json();
+      document.getElementById('planSaveNote').textContent = data.msg;
+      if (data.filename) document.getElementById('kmlName').value = data.filename;
+      pollState();
+    }
+
+    async function downloadPlannerKml() {
+      if (plannerWps.length) {
+        await savePlanKml(false);
+      }
+      window.location.href = '/api/export_kml';
+    }
+
+    // --- Parameters Tab ---
+    function filterChip(prefix) {
+      document.getElementById('paramSearch').value = prefix;
+      loadParamTable();
+    }
+
+    async function fetchAllParams() {
+      const res = await fetch('/api/params/fetch', { method: 'POST', body: '{}' });
+      const data = await res.json();
+      if (!data.ok) alert(data.msg);
+      pollState();
+    }
+
+    async function fillMissingParams() {
+      const res = await fetch('/api/params/fill_missing', { method: 'POST', body: '{}' });
+      const data = await res.json();
+      if (!data.ok) alert(data.msg);
+      else document.getElementById('paramSyncLabel').textContent = data.msg;
+    }
+
+    async function loadParamTable() {
+      try {
+        const q = encodeURIComponent(document.getElementById('paramSearch').value.trim());
+        const res = await fetch(`/api/params?q=${q}`);
+        const data = await res.json();
+        const tbody = document.getElementById('paramTableBody');
+        const list = data.params || [];
+        if (!list.length) {
+          tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted);">No matching parameters yet. Click "Fetch All Params" if connected.</td></tr>';
+          return;
+        }
+        const shown = list.slice(0, 250);
+        tbody.innerHTML = shown.map(p => `
+          <tr>
+            <td><code><b>${p.id}</b></code></td>
+            <td><code>${p.value}</code></td>
+            <td style="color:var(--muted);">${p.type_name}</td>
+            <td><input type="number" step="any" id="pEdit_${p.id}" value="${p.value}" style="width:110px;" /></td>
+            <td><button class="sm" onclick="writeParam('${p.id}')">Write</button></td>
+            <td id="pStat_${p.id}" style="color:var(--muted);">${p.updated_at}</td>
+          </tr>
+        `).join('') + (list.length > 250 ? `<tr><td colspan="6" style="color:var(--muted);">Showing first 250 of ${list.length} matches — narrow your search filter.</td></tr>` : '');
+      } catch (e) {}
+    }
+
+    async function writeParam(pid) {
+      const inp = document.getElementById(`pEdit_${pid}`);
+      const stat = document.getElementById(`pStat_${pid}`);
+      const val = parseFloat(inp.value);
+      if (!Number.isFinite(val)) { alert('Enter a numeric value.'); return; }
+      stat.textContent = 'Writing...'; stat.style.color = '#e3b341';
+      const res = await fetch('/api/params/set', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: pid, value: val }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        stat.textContent = 'Confirmed!'; stat.style.color = '#56d364';
+        loadParamTable();
+      } else {
+        stat.textContent = data.msg; stat.style.color = '#f85149';
+      }
     }
 
     setInterval(pollState, 700);
