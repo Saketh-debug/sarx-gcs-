@@ -15,14 +15,18 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import math
 import os
+import queue
 import shlex
+import socket
 import sys
 import threading
 import time
 import zlib
-from typing import Any, Deque, Dict, Optional
+from typing import Any, Callable, Deque, Dict, Optional, Tuple
 
+import serial
 import serial.tools.list_ports
+from pymavlink.dialects.v20 import ardupilotmega as mavlink2
 try:
     from pymavlink import mavutil
 except Exception:
@@ -33,7 +37,258 @@ sys.path.insert(0, SCRIPT_DIR)
 sys.path.insert(0, os.path.join(SCRIPT_DIR, "..", "common"))
 
 import remote_cmd_codec as rc  # noqa: E402
-from ground_launcher import SerialMavlinkBridge  # noqa: E402
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in meters between two lat/lon points."""
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+class SerialMavlinkBridge:
+    """Bridges Ground ESP32 COM port <-> Mission Planner UDP & TUNNEL codec."""
+
+    def __init__(
+        self,
+        port: str,
+        baud: int,
+        mp_udp_port: int,
+        on_event: Callable[[Dict[str, Any]], None],
+    ) -> None:
+        self.port = port
+        self.baud = baud
+        self.mp_udp_port = mp_udp_port
+        self._on_event = on_event
+
+        self._ser: Optional[serial.Serial] = None
+        self._udp: Optional[socket.socket] = None
+        self._tx_lock = threading.Lock()
+        self._running = False
+
+        self._mav_tx = mavlink2.MAVLink(None, srcSystem=255, srcComponent=190)
+        self._mav_rx = mavlink2.MAVLink(None)
+        self._seq = 0
+        self._pending_acks: Dict[int, Any] = {}
+        self._rx_parse_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=512)
+        self._ser_rx_bytes = 0
+        self._ser_tx_bytes = 0
+        self._udp_rx_bytes = 0
+        self._udp_tx_bytes = 0
+        self._home_lat: Optional[float] = None
+        self._home_lon: Optional[float] = None
+        self._cur_lat: Optional[float] = None
+        self._cur_lon: Optional[float] = None
+        self._tlm: Dict[str, Optional[float]] = {
+            "alt": None,
+            "groundspeed": None,
+            "dist_wp": None,
+            "yaw": None,
+            "vspeed": None,
+            "dist_mav": None,
+        }
+
+    def start(self) -> None:
+        self._ser = serial.Serial(self.port, self.baud, timeout=0.01)
+        self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._udp.bind(("127.0.0.1", 0))
+        self._udp.settimeout(0.2)
+        self._running = True
+
+        threading.Thread(target=self._serial_rx_loop, daemon=True).start()
+        threading.Thread(target=self._mav_parse_loop, daemon=True).start()
+        threading.Thread(target=self._udp_rx_loop, daemon=True).start()
+        threading.Thread(target=self._stats_loop, daemon=True).start()
+
+    def stop(self) -> None:
+        self._running = False
+        if self._udp is not None:
+            try:
+                self._udp.close()
+            except Exception:
+                pass
+            self._udp = None
+        if self._ser is not None:
+            try:
+                self._ser.close()
+            except Exception:
+                pass
+            self._ser = None
+
+    def _write_serial(self, data: bytes) -> None:
+        if not self._ser or not self._running:
+            return
+        with self._tx_lock:
+            try:
+                self._ser.write(data)
+                self._ser_tx_bytes += len(data)
+            except Exception as exc:
+                self._on_event({"kind": "error", "text": f"Serial write error: {exc}"})
+
+    def _serial_rx_loop(self) -> None:
+        assert self._ser is not None
+        assert self._udp is not None
+        mp_addr = ("127.0.0.1", self.mp_udp_port)
+
+        while self._running:
+            try:
+                waiting = self._ser.in_waiting
+                chunk = self._ser.read(min(waiting, 4096) if waiting > 0 else 1)
+            except Exception as exc:
+                if self._running:
+                    self._on_event({"kind": "error", "text": f"Serial read error: {exc}"})
+                break
+            if not chunk:
+                continue
+
+            self._ser_rx_bytes += len(chunk)
+
+            if self.mp_udp_port > 0:
+                try:
+                    sent = self._udp.sendto(chunk, mp_addr)
+                    self._udp_tx_bytes += sent
+                except Exception:
+                    pass
+
+            if self._rx_parse_queue.full():
+                try:
+                    self._rx_parse_queue.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                self._rx_parse_queue.put_nowait(chunk)
+            except queue.Full:
+                pass
+
+    def _mav_parse_loop(self) -> None:
+        while self._running:
+            try:
+                chunk = self._rx_parse_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                msgs = self._mav_rx.parse_buffer(chunk)
+            except Exception:
+                continue
+            if not msgs:
+                continue
+            for msg in msgs:
+                self._handle_mavlink_msg(msg)
+
+    def _stats_loop(self) -> None:
+        while self._running:
+            self._on_event({
+                "kind": "stats",
+                "ser_rx": self._ser_rx_bytes,
+                "ser_tx": self._ser_tx_bytes,
+                "udp_rx": self._udp_rx_bytes,
+                "udp_tx": self._udp_tx_bytes,
+            })
+            time.sleep(0.5)
+
+    def _udp_rx_loop(self) -> None:
+        assert self._udp is not None
+        while self._running:
+            try:
+                data, _ = self._udp.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+            if data:
+                self._udp_rx_bytes += len(data)
+                self._write_serial(data)
+
+    def _handle_mavlink_msg(self, msg: Any) -> None:
+        mtype = msg.get_type()
+        if mtype == "HEARTBEAT":
+            src_comp = msg.get_srcComponent()
+            if src_comp == rc.COMP_PI_BRIDGE:
+                self._on_event({"kind": "pi_hb", "ts": time.time()})
+            elif src_comp == rc.COMP_AUTOPILOT:
+                self._on_event({"kind": "fc_hb", "ts": time.time()})
+            return
+
+        if mtype == "GLOBAL_POSITION_INT":
+            self._tlm["alt"] = msg.relative_alt / 1000.0
+            self._cur_lat = msg.lat / 1e7
+            self._cur_lon = msg.lon / 1e7
+            if self._home_lat is not None and self._home_lon is not None:
+                self._tlm["dist_mav"] = _haversine_m(
+                    self._home_lat, self._home_lon, self._cur_lat, self._cur_lon
+                )
+            self._on_event({"kind": "tlm", "data": dict(self._tlm)})
+            return
+
+        if mtype == "HOME_POSITION":
+            self._home_lat = msg.latitude / 1e7
+            self._home_lon = msg.longitude / 1e7
+            if self._cur_lat is not None and self._cur_lon is not None:
+                self._tlm["dist_mav"] = _haversine_m(
+                    self._home_lat, self._home_lon, self._cur_lat, self._cur_lon
+                )
+                self._on_event({"kind": "tlm", "data": dict(self._tlm)})
+            return
+
+        if mtype == "VFR_HUD":
+            self._tlm["groundspeed"] = float(msg.groundspeed)
+            self._tlm["vspeed"] = float(msg.climb)
+            if self._tlm["alt"] is None:
+                self._tlm["alt"] = float(msg.alt)
+            if self._tlm["yaw"] is None:
+                self._tlm["yaw"] = float(msg.heading) % 360.0
+            self._on_event({"kind": "tlm", "data": dict(self._tlm)})
+            return
+
+        if mtype == "ATTITUDE":
+            self._tlm["yaw"] = math.degrees(msg.yaw) % 360.0
+            self._on_event({"kind": "tlm", "data": dict(self._tlm)})
+            return
+
+        if mtype == "NAV_CONTROLLER_OUTPUT":
+            self._tlm["dist_wp"] = float(msg.wp_dist)
+            self._on_event({"kind": "tlm", "data": dict(self._tlm)})
+            return
+
+        if mtype == "STATUSTEXT":
+            raw_text = msg.text
+            if isinstance(raw_text, bytes):
+                raw_text = raw_text.decode("utf-8", errors="replace")
+            clean_text = str(raw_text).rstrip("\x00").strip()
+            if clean_text:
+                ts_str = time.strftime("%d-%m-%Y %H:%M:%S")
+                self._on_event({"kind": "statustext", "text": f"{ts_str} : {clean_text}"})
+            return
+
+        if mtype == "TUNNEL" and msg.payload_type == rc.TUNNEL_PAYLOAD_TYPE:
+            payload = bytes(msg.payload[: msg.payload_length])
+            frame = rc.unpack_frame(payload)
+            if not frame:
+                return
+            ftype = frame["type"]
+            body = frame["body"]
+
+            if ftype == rc.MSG_STATUS:
+                status = rc.parse_status(body)
+                if status:
+                    self._on_event({"kind": "status", "data": status})
+            elif ftype == rc.MSG_LOG:
+                log_entry = rc.parse_log(body)
+                if log_entry:
+                    self._on_event({"kind": "log", "data": log_entry})
+            elif ftype == rc.MSG_ACK:
+                ack = rc.parse_ack(body)
+                if ack:
+                    entry = self._pending_acks.get(frame["seq"])
+                    if isinstance(entry, threading.Event):
+                        entry.set()
+                    elif isinstance(entry, dict):
+                        entry["ack"] = ack
+                        entry["ev"].set()
+                    self._on_event({"kind": "ack", "data": ack})
 
 
 class ExtendedGroundBridge(SerialMavlinkBridge):
