@@ -651,8 +651,8 @@ class GroundLauncherApp:
         )
         self.stop_scout_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
 
-        # Card 2: Mission (saketh.py)
-        mission_card = ttk.LabelFrame(ctrl_frame, text="2. Person-Detect Mission (saketh.py)")
+        # Card 2: Mission (saketh.py / saketh2.py)
+        mission_card = ttk.LabelFrame(ctrl_frame, text="2. Person-Detect Mission (saketh.py / saketh2.py)")
         mission_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
 
         mission_top = ttk.Frame(mission_card)
@@ -662,6 +662,22 @@ class GroundLauncherApp:
         ttk.Button(
             mission_top, text="Edit All Flags...", command=self._edit_mission_flags
         ).pack(side="right")
+
+        script_frame = ttk.Frame(mission_top)
+        script_frame.pack(side="right", padx=(0, 8))
+        ttk.Label(script_frame, text="Script:").pack(side="left", padx=(0, 4))
+        self.mission_script_var = tk.StringVar(value=rc.DEFAULT_MISSION_SCRIPT)
+        self.mission_script_combo = ttk.Combobox(
+            script_frame,
+            textvariable=self.mission_script_var,
+            values=list(rc.MISSION_SCRIPTS),
+            width=12,
+            state="readonly",
+        )
+        self.mission_script_combo.pack(side="left")
+        self.mission_script_combo.bind(
+            "<<ComboboxSelected>>", lambda _e: self._update_cmd_previews()
+        )
 
         # Quick Mission Controls: --kml, Upload KML, --delay, --dry-run
         mission_opts = ttk.Frame(mission_card)
@@ -725,7 +741,7 @@ class GroundLauncherApp:
             command=lambda: self._clear_widget(self.scout_log_text),
         ).pack(anchor="e", padx=6, pady=(0, 4))
 
-        mission_log_frame = ttk.LabelFrame(terms_frame, text="Person-Detect Mission Output (saketh.py)")
+        mission_log_frame = ttk.LabelFrame(terms_frame, text="Person-Detect Mission Output (saketh.py / saketh2.py)")
         mission_log_frame.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
         self.mission_log_text = scrolledtext.ScrolledText(
             mission_log_frame, wrap="word", font=("Consolas", 9), height=12,
@@ -796,9 +812,10 @@ class GroundLauncherApp:
             self.dry_run_var.set(bool(new_flags.get("--dry-run", False)))
             self._update_cmd_previews()
 
+        script_name = self.mission_script_var.get().strip() or rc.DEFAULT_MISSION_SCRIPT
         FlagEditorDialog(
             self.root,
-            "Person-Detect Mission Flags (saketh.py)",
+            f"Person-Detect Mission Flags ({script_name})",
             rc.MISSION_FLAG_SPEC,
             self._mission_flags,
             _apply,
@@ -835,11 +852,12 @@ class GroundLauncherApp:
             mission_args = rc.build_flag_args(rc.MISSION_FLAG_SPEC, self._mission_flags)
         except Exception as exc:
             mission_args = [f"<invalid: {exc}>"]
+        script_name = self.mission_script_var.get().strip() or rc.DEFAULT_MISSION_SCRIPT
         self.scout_preview_lbl.configure(
             text="Cmd: pi_scout_runner.py " + " ".join(scout_args)
         )
         self.mission_preview_lbl.configure(
-            text="Cmd: saketh.py " + " ".join(mission_args)
+            text=f"Cmd: {script_name} " + " ".join(mission_args)
         )
 
     def _browse_and_upload_kml(self) -> None:
@@ -877,8 +895,11 @@ class GroundLauncherApp:
         if "--kml" not in self._mission_flags:
             self._set_note("[Mission] --kml is required before starting mission.")
             return
-        self._set_note("Sending START_MISSION...")
-        self.bridge.send_command(rc.CMD_START_MISSION, args_dict=dict(self._mission_flags))
+        script_name = self.mission_script_var.get().strip() or rc.DEFAULT_MISSION_SCRIPT
+        payload_args = dict(self._mission_flags)
+        payload_args["script"] = script_name
+        self._set_note(f"Sending START_MISSION ({script_name})...")
+        self.bridge.send_command(rc.CMD_START_MISSION, args_dict=payload_args)
 
     def _toggle_connect(self) -> None:
         if self.bridge is not None:

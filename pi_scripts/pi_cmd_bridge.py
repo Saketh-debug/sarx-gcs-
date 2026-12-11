@@ -607,17 +607,23 @@ class PiCommandBridge:
         elif cmd_id == rc.CMD_STOP_SCOUT:
             ok, note = self.scout.stop_async(graceful_timeout=15.0)
         elif cmd_id == rc.CMD_START_MISSION:
-            cmd = self._build_start_cmd(
-                cmd_id,
-                flags,
-                arg,
-                self._mission_base,
-                rc.MISSION_FLAG_SPEC,
-                self.mission.cmd,
-                legacy_arg_key="--kml",
-            )
-            print(f"[bridge] Mission cmd: {' '.join(cmd)}")
-            ok, note = self.mission.start(cmd_override=cmd)
+            try:
+                cmd = self._build_start_cmd(
+                    cmd_id,
+                    flags,
+                    arg,
+                    self._mission_base,
+                    rc.MISSION_FLAG_SPEC,
+                    self.mission.cmd,
+                    legacy_arg_key="--kml",
+                    allowed_scripts=rc.MISSION_SCRIPTS,
+                    script_dir=self.mission.cwd,
+                )
+            except ValueError as exc:
+                ok, note = False, str(exc)
+            else:
+                print(f"[bridge] Mission cmd: {' '.join(cmd)}")
+                ok, note = self.mission.start(cmd_override=cmd)
         elif cmd_id == rc.CMD_STOP_MISSION:
             ok, note = self.mission.stop_async(graceful_timeout=15.0)
         elif cmd_id == rc.CMD_GET_STATUS:
@@ -638,6 +644,8 @@ class PiCommandBridge:
         spec: list,
         fallback_cmd: list[str],
         legacy_arg_key: Optional[str] = None,
+        allowed_scripts: Optional[Tuple[str, ...]] = None,
+        script_dir: Optional[str] = None,
     ) -> list[str]:
         """Resolve dynamic CLI flags from staged/inline JSON or fall back to defaults."""
         args_dict: Optional[dict] = None
@@ -652,7 +660,18 @@ class PiCommandBridge:
                 args_dict = None
 
         if args_dict is not None:
-            return list(base_cmd) + rc.build_flag_args(
+            resolved_base = list(base_cmd)
+            if allowed_scripts and "script" in args_dict:
+                script_name = str(args_dict["script"]).strip()
+                if script_name not in allowed_scripts:
+                    raise ValueError(f"Unsupported mission script: {script_name!r}")
+                if script_dir and not os.path.isfile(os.path.join(script_dir, script_name)):
+                    raise ValueError(f"Missing {script_name} in {script_dir}")
+                for i, token in enumerate(resolved_base):
+                    if token in allowed_scripts:
+                        resolved_base[i] = script_name
+                        break
+            return resolved_base + rc.build_flag_args(
                 spec, args_dict, path_resolver=self._resolve_kml_path
             )
 

@@ -274,6 +274,9 @@ SCOUT_FLAG_SPEC = [
     ("--no-record", "bool", False, "1", "Disable video recording"),
 ]
 
+MISSION_SCRIPTS = ("saketh.py", "saketh2.py")
+DEFAULT_MISSION_SCRIPT = "saketh.py"
+
 MISSION_FLAG_SPEC = [
     ("--kml", "str", True, "cricket_ground.kml", "KML waypoint filename"),
     ("--alt", "float", True, "10", "Takeoff/cruise altitude (m)"),
