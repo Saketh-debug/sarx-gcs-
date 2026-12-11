@@ -128,7 +128,7 @@ class PiScoutPipeline:
         self.dedup_radius_m = float(geo.get("dedup_radius_m", 12.0))
         self.min_detections = int(geo.get("min_detections_to_confirm", 3))
         self.max_usable_range = float(geo.get("max_usable_range_m", 75.0))
-        self.min_grazing_angle_deg = float(geo.get("min_grazing_angle_deg", 20.0))
+        self.min_grazing_angle_deg = self._resolve_min_grazing_angle(geo)
         self.max_bank_deg = float(geo.get("max_bank_deg", 20.0))
         self.max_pitch_deg = float(geo.get("max_pitch_deg", 25.0))
         self.anchor_mode_cfg = str(geo.get("anchor_mode", "bottom_center")).strip().lower()
@@ -157,6 +157,7 @@ class PiScoutPipeline:
         self.live_json_path = ""
         self.live_csv_path = ""
         self.video_out_path = ""
+        self.raw_video_out_path = ""
         self._last_export_time = 0.0
 
         # Standby / remote control settings
@@ -178,6 +179,26 @@ class PiScoutPipeline:
         self.survivor_table: Optional[GlobalSurvivorTable] = None
         self.param_logger: Optional[TelemetryParameterLogger] = None
         self.video_writer: Optional[cv2.VideoWriter] = None
+        self.raw_video_writer: Optional[cv2.VideoWriter] = None
+
+    def _resolve_min_grazing_angle(self, geo: dict) -> float:
+        """Selects min_grazing_angle_deg from per-tilt map when available, else scalar default."""
+        by_tilt = geo.get("min_grazing_angle_by_tilt")
+        if isinstance(by_tilt, dict) and by_tilt:
+            for tilt_key, angle in by_tilt.items():
+                try:
+                    if abs(float(tilt_key) - self.camera_tilt_deg) <= 2.0:
+                        return float(angle)
+                except (TypeError, ValueError):
+                    continue
+        raw = geo.get("min_grazing_angle_deg", 20.0)
+        if raw is None or str(raw).strip().lower() == "auto":
+            if self.camera_tilt_deg <= -75.0:
+                return 45.0
+            if self.camera_tilt_deg <= -45.0:
+                return 30.0
+            return 25.0
+        return float(raw)
 
     def _create_detector(self) -> BaseDetector:
         """Creates NCNN detector (primary) with ONNX Runtime fallback."""
@@ -288,7 +309,7 @@ class PiScoutPipeline:
             print(f"[4/5] Initializing Ray-Cast Engine from calibration: {cal_path} (Cam Tilt: {self.camera_tilt_deg}°)...")
             cam_model = CameraModel.from_calibration_file(cal_path, width=width, height=height)
         else:
-            print(f"[4/5] Initializing Ray-Cast Engine (FOV: {self.hfov_deg}°, Cam Tilt: {self.camera_tilt_deg}°)...")
+            print(f"[4/5] Initializing Ray-Cast Engine (FOV: {self.hfov_deg}°, Cam Tilt: {self.camera_tilt_deg}°, Min Grazing: {self.min_grazing_angle_deg}°)...")
             cam_model = CameraModel(width=width, height=height, hfov_deg=self.hfov_deg)
         self.engine = RayCastEngine(
             camera=cam_model,
@@ -336,6 +357,8 @@ class PiScoutPipeline:
             self.live_csv_path = os.path.join(self.output_dir, self.live_csv_filename_cfg or f"{run_timestamp}.csv")
             video_name = self.video_filename_cfg or f"{run_timestamp}{self.video_extension}"
             self.video_out_path = os.path.join(self.output_dir, video_name)
+            raw_stem, raw_ext = os.path.splitext(video_name)
+            self.raw_video_out_path = os.path.join(self.output_dir, f"{raw_stem}_raw{raw_ext}")
 
             self.tracker = MultiObjectTracker(
                 iou_threshold=0.25,
@@ -353,22 +376,26 @@ class PiScoutPipeline:
             self._last_export_time = 0.0
 
             if self.save_video:
-                self.video_writer = self._open_video_writer()
+                self.video_writer = self._open_video_writer(self.video_out_path)
+                self.raw_video_writer = self._open_video_writer(self.raw_video_out_path)
                 print(f"[Vision] Recording started ({self.video_codec}) -> {self.video_out_path}", flush=True)
+                if self.raw_video_writer is not None:
+                    print(f"[Vision] Raw recording started ({self.video_codec}) -> {self.raw_video_out_path}", flush=True)
             else:
                 print(f"[Vision] Detection started (video recording disabled)", flush=True)
             self.detecting = True
 
-    def _open_video_writer(self) -> Optional[cv2.VideoWriter]:
+    def _open_video_writer(self, out_path: Optional[str] = None) -> Optional[cv2.VideoWriter]:
         """Opens standard MP4 VideoWriter."""
+        target_path = out_path or self.video_out_path
         fps = min(15.0, self.target_fps)
         size = (self._frame_width, self._frame_height)
         fourcc = cv2.VideoWriter_fourcc(*self.video_codec[:4])
-        writer = cv2.VideoWriter(self.video_out_path, fourcc, fps, size)
+        writer = cv2.VideoWriter(target_path, fourcc, fps, size)
         if writer.isOpened():
             return writer
         writer.release()
-        print(f"[WARN] Could not open VideoWriter for {self.video_out_path}; video recording disabled.")
+        print(f"[WARN] Could not open VideoWriter for {target_path}; video recording disabled.")
         return None
 
     def _stop_session(self) -> None:
@@ -382,6 +409,10 @@ class PiScoutPipeline:
                 print(f"[Vision] Recording stopped & saved -> {self.video_out_path}", flush=True)
             elif was_detecting:
                 print("[Vision] Detection paused -> entering STANDBY", flush=True)
+            if self.raw_video_writer is not None:
+                self.raw_video_writer.release()
+                self.raw_video_writer = None
+                print(f"[Vision] Raw recording stopped & saved -> {self.raw_video_out_path}", flush=True)
             if was_detecting and self.survivor_table and self.live_json_path:
                 confirmed = self.survivor_table.get_confirmed_survivors()
                 self._export_live_survivors(confirmed)
@@ -565,6 +596,9 @@ class PiScoutPipeline:
                     # 7. Render Visualization / Video Recording
                     with self._ctrl_lock:
                         if self.detecting and (self.save_video or not self.headless):
+                            if self.raw_video_writer:
+                                self.raw_video_writer.write(frame)
+
                             self._annotate_frame(frame, detections, confirmed_in_frame, telem, timestamp, len(confirmed_survivors))
 
                             if self.video_writer:
@@ -695,6 +729,9 @@ class PiScoutPipeline:
         if self.video_writer:
             self.video_writer.release()
             self.video_writer = None
+        if self.raw_video_writer:
+            self.raw_video_writer.release()
+            self.raw_video_writer = None
         if self.param_logger is not None:
             self.param_logger.close()
             self.param_logger = None

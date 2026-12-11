@@ -74,6 +74,16 @@ class TestGeotagMerge(unittest.TestCase):
         })
         self.assertEqual(p_auto._anchor_mode, "center")
 
+    def test_min_grazing_angle_adapts_by_tilt(self):
+        by_tilt = {-90: 45.0, -60: 30.0, -30: 25.0}
+        for tilt, expected in ((-90.0, 45.0), (-60.0, 30.0), (-30.0, 25.0)):
+            p = PiScoutPipeline({
+                "camera": {"mount_pitch_deg": tilt},
+                "geotagging": {"min_grazing_angle_by_tilt": by_tilt, "min_grazing_angle_deg": 20.0},
+                "output": {"headless": True},
+            })
+            self.assertEqual(p.min_grazing_angle_deg, expected)
+
     def test_tracker_does_not_emit_missed_frames(self):
         from src.tracking.tracker import MultiObjectTracker
         tracker = MultiObjectTracker(iou_threshold=0.25, max_missed_frames=5, min_hits_to_confirm=2)
