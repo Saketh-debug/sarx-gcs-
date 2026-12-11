@@ -421,8 +421,6 @@ class PiCommandBridge:
             "saketh.py",
             "--conn",
             "udpin:127.0.0.1:14552",
-            "--vision-port",
-            "14560",
         ]
 
         self.scout = ManagedProcess(

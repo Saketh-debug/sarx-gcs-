@@ -281,6 +281,7 @@ MISSION_FLAG_SPEC = [
     ("--kml", "str", True, "cricket_ground.kml", "KML waypoint filename"),
     ("--alt", "float", True, "10", "Takeoff/cruise altitude (m)"),
     ("--delay", "int", True, "10", "Countdown timer before launch (s)"),
+    ("--vision-port", "int", True, "14560", "pi_scout_runner UDP control port"),
     ("--dry-run", "bool", False, "1", "Dry-run: parse KML & check links only"),
     ("--launch", "str", False, "", "Optional launch coord 'lat,lon'"),
     ("--land", "str", False, "", "Optional land coord 'lat,lon'"),
