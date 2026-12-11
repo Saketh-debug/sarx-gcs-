@@ -66,7 +66,7 @@ class TestPipelineFixes(unittest.TestCase):
         self.assertEqual(cfg["camera"]["width"], 1280)
         self.assertEqual(cfg["camera"]["height"], 720)
         self.assertEqual(cfg["detection"]["target_fps"], 5.5)
-        self.assertAlmostEqual(cfg["camera"]["hfov_deg"], 108.3)
+        self.assertAlmostEqual(cfg["camera"]["hfov_deg"], 94.4)
         self.assertEqual(cfg["camera"]["shutter_us"], 0)
         self.assertEqual(cfg["camera"]["exposure_mode"], "sport")
         self.assertEqual(cfg["camera"]["analogue_gain"], 0.0)
