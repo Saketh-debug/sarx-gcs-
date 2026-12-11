@@ -28,6 +28,8 @@ MSG_LOG = 3
 MSG_ACK = 4
 MSG_KML_META = 5
 MSG_KML_CHUNK = 6
+MSG_ARGS_META = 7
+MSG_ARGS_CHUNK = 8
 
 # Target IDs
 TARGET_BRIDGE = 0
@@ -41,9 +43,11 @@ CMD_START_MISSION = 3
 CMD_STOP_MISSION = 4
 CMD_GET_STATUS = 5
 CMD_KML_UPLOAD = 6
+CMD_ARGS_UPLOAD = 7
 
 # Command flags
 FLAG_SCOUT_STANDBY = 0x01
+FLAG_USE_STAGED_ARGS = 0x02
 
 CMD_NAMES = {
     CMD_START_SCOUT: "START_SCOUT",
@@ -52,6 +56,7 @@ CMD_NAMES = {
     CMD_STOP_MISSION: "STOP_MISSION",
     CMD_GET_STATUS: "GET_STATUS",
     CMD_KML_UPLOAD: "KML_UPLOAD",
+    CMD_ARGS_UPLOAD: "ARGS_UPLOAD",
 }
 
 
@@ -210,3 +215,113 @@ def parse_kml_chunk(frame: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "chunk_idx": int(frame["flags"]),
         "data": frame["body"],
     }
+
+
+def make_args_meta(target_cmd: int, total_chunks: int, crc32: int, seq: int = 0) -> bytes:
+    """Encode MSG_ARGS_META header for multi-frame JSON CLI arguments."""
+    body = struct.pack("<BHI", target_cmd & 0xFF, total_chunks & 0xFFFF, crc32 & 0xFFFFFFFF)
+    return pack_frame(MSG_ARGS_META, seq=seq, flags=0, body=body)
+
+
+def parse_args_meta(body: bytes) -> Optional[Dict[str, Any]]:
+    """Decode MSG_ARGS_META body."""
+    if len(body) < 7:
+        return None
+    target_cmd, total_chunks, crc32 = struct.unpack("<BHI", body[:7])
+    return {
+        "target_cmd": target_cmd,
+        "total_chunks": total_chunks,
+        "crc32": crc32,
+    }
+
+
+def make_args_chunk(chunk_idx: int, data: bytes, seq: int = 0) -> bytes:
+    """Encode one compressed JSON CLI args chunk; chunk_idx is in flags."""
+    return pack_frame(MSG_ARGS_CHUNK, seq=seq, flags=chunk_idx & 0xFFFF, body=data[:MAX_BODY_SIZE])
+
+
+def parse_args_chunk(frame: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Decode MSG_ARGS_CHUNK frame."""
+    if frame.get("type") != MSG_ARGS_CHUNK:
+        return None
+    return {
+        "chunk_idx": int(frame["flags"]),
+        "data": frame["body"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Shared CLI flag specifications (used by both Ground UI and Pi Bridge)
+# Each tuple: (flag_name, kind, default_enabled, default_value, help_text)
+#   kind in {"str", "int", "float", "bool"}
+# Unset / disabled / empty flags are omitted completely (never passed as 0).
+# ---------------------------------------------------------------------------
+
+SCOUT_FLAG_SPEC = [
+    ("--model", "str", True, "models/yolo26n_640_ncnn_model", "YOLO model path"),
+    ("--fps", "float", True, "6", "Target detection FPS"),
+    ("--conf", "float", False, "0.25", "Confidence threshold"),
+    ("--imgsz", "int", False, "640", "Inference image size"),
+    ("--threads", "int", False, "4", "CPU threads"),
+    ("--alt", "float", False, "20.0", "Fallback altitude AGL (m)"),
+    ("--tilt", "float", False, "-30.0", "Camera mount pitch (deg)"),
+    ("--hfov", "float", False, "62.2", "Camera horizontal FOV (deg)"),
+    ("--dedup", "float", False, "5.0", "Survivor dedup radius (m)"),
+    ("--min-det", "int", False, "3", "Min detections to confirm"),
+    ("--source", "str", False, "0", "Camera source index or video path"),
+    ("--out-video", "str", False, "", "Output video filename"),
+    ("--standby", "bool", False, "1", "Start in standby (wait for mission)"),
+    ("--no-record", "bool", False, "1", "Disable video recording"),
+]
+
+MISSION_FLAG_SPEC = [
+    ("--kml", "str", True, "cricket_ground.kml", "KML waypoint filename"),
+    ("--alt", "float", True, "10", "Takeoff/cruise altitude (m)"),
+    ("--delay", "int", True, "10", "Countdown timer before launch (s)"),
+    ("--dry-run", "bool", False, "1", "Dry-run: parse KML & check links only"),
+    ("--launch", "str", False, "", "Optional launch coord 'lat,lon'"),
+    ("--land", "str", False, "", "Optional land coord 'lat,lon'"),
+    ("--use-kml-alt", "bool", False, "1", "Use positive KML altitudes"),
+    ("--accept-radius", "float", False, "2.5", "Waypoint acceptance radius (m)"),
+    ("--dwell", "float", False, "2.0", "Waypoint dwell time (s)"),
+    ("--yaw-rate", "float", False, "45.0", "360-deg yaw rate (deg/s)"),
+    ("--min-sats", "int", False, "8", "Min GPS satellites for prearm"),
+    ("--max-hdop", "float", False, "2.0", "Max GPS HDOP for prearm"),
+    ("--max-wp-dist", "float", False, "2000.0", "Max waypoint distance (m)"),
+    ("--max-alt", "float", False, "120.0", "Max allowed altitude (m)"),
+]
+
+
+def build_flag_args(
+    spec: list,
+    values: Dict[str, Any],
+    path_resolver: Optional[Any] = None,
+) -> list[str]:
+    """Build CLI argument list from a flag spec and dict, omitting unset flags.
+
+    Only flags present in `spec` with a non-None, non-empty value are emitted.
+    """
+    spec_map = {item[0]: item[1] for item in spec}
+    out: list[str] = []
+    for flag, kind, *_ in spec:
+        if flag not in values:
+            continue
+        raw = values[flag]
+        if raw is None:
+            continue
+        if kind == "bool":
+            if bool(raw) and str(raw).strip().lower() not in ("0", "false", "no", ""):
+                out.append(flag)
+            continue
+        text = str(raw).strip()
+        if text == "":
+            continue
+        if kind == "int":
+            text = str(int(text))
+        elif kind == "float":
+            text = str(float(text))
+        if flag == "--kml" and path_resolver is not None:
+            text = path_resolver(text)
+        out.extend([flag, text])
+    return out
+

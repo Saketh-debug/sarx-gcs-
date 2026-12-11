@@ -9,6 +9,7 @@ streaming their live console output back over MAVLink 2 TUNNEL frames.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import queue
@@ -17,8 +18,9 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import scrolledtext, ttk
-from typing import Any, Callable, Dict, Optional
+import zlib
+from tkinter import filedialog, scrolledtext, ttk
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import serial
 import serial.tools.list_ports
@@ -61,7 +63,12 @@ class SerialMavlinkBridge:
         self._mav_tx = mavlink2.MAVLink(None, srcSystem=255, srcComponent=190)
         self._mav_rx = mavlink2.MAVLink(None)
         self._seq = 0
-        self._pending_acks: Dict[int, threading.Event] = {}
+        self._pending_acks: Dict[int, Dict[str, Any]] = {}
+        self._rx_parse_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=512)
+        self._ser_rx_bytes = 0
+        self._ser_tx_bytes = 0
+        self._udp_rx_bytes = 0
+        self._udp_tx_bytes = 0
         self._home_lat: Optional[float] = None
         self._home_lon: Optional[float] = None
         self._cur_lat: Optional[float] = None
@@ -76,14 +83,16 @@ class SerialMavlinkBridge:
         }
 
     def start(self) -> None:
-        self._ser = serial.Serial(self.port, self.baud, timeout=0.05)
+        self._ser = serial.Serial(self.port, self.baud, timeout=0.01)
         self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._udp.bind(("127.0.0.1", 0))
         self._udp.settimeout(0.2)
         self._running = True
 
         threading.Thread(target=self._serial_rx_loop, daemon=True).start()
+        threading.Thread(target=self._mav_parse_loop, daemon=True).start()
         threading.Thread(target=self._udp_rx_loop, daemon=True).start()
+        threading.Thread(target=self._stats_loop, daemon=True).start()
 
     def stop(self) -> None:
         self._running = False
@@ -106,6 +115,7 @@ class SerialMavlinkBridge:
         with self._tx_lock:
             try:
                 self._ser.write(data)
+                self._ser_tx_bytes += len(data)
             except Exception as exc:
                 self._on_event({"kind": "error", "text": f"Serial write error: {exc}"})
 
@@ -116,7 +126,8 @@ class SerialMavlinkBridge:
 
         while self._running:
             try:
-                chunk = self._ser.read(512)
+                waiting = self._ser.in_waiting
+                chunk = self._ser.read(min(waiting, 4096) if waiting > 0 else 1)
             except Exception as exc:
                 if self._running:
                     self._on_event({"kind": "error", "text": f"Serial read error: {exc}"})
@@ -124,22 +135,52 @@ class SerialMavlinkBridge:
             if not chunk:
                 continue
 
-            # Forward raw MAVLink stream to Mission Planner UDP port
+            self._ser_rx_bytes += len(chunk)
+
+            # Forward raw MAVLink stream to Mission Planner UDP port immediately
             if self.mp_udp_port > 0:
                 try:
-                    self._udp.sendto(chunk, mp_addr)
+                    sent = self._udp.sendto(chunk, mp_addr)
+                    self._udp_tx_bytes += sent
                 except Exception:
                     pass
 
-            # Parse MAVLink messages for Pi Bridge heartbeats & TUNNEL frames
-            for b in chunk:
+            # Offload MAVLink parsing so UI telemetry never stalls Mission Planner
+            if self._rx_parse_queue.full():
                 try:
-                    msg = self._mav_rx.parse_char(bytes([b]))
-                except Exception:
-                    continue
-                if msg is None:
-                    continue
+                    self._rx_parse_queue.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                self._rx_parse_queue.put_nowait(chunk)
+            except queue.Full:
+                pass
+
+    def _mav_parse_loop(self) -> None:
+        while self._running:
+            try:
+                chunk = self._rx_parse_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                msgs = self._mav_rx.parse_buffer(chunk)
+            except Exception:
+                continue
+            if not msgs:
+                continue
+            for msg in msgs:
                 self._handle_mavlink_msg(msg)
+
+    def _stats_loop(self) -> None:
+        while self._running:
+            self._on_event({
+                "kind": "stats",
+                "ser_rx": self._ser_rx_bytes,
+                "ser_tx": self._ser_tx_bytes,
+                "udp_rx": self._udp_rx_bytes,
+                "udp_tx": self._udp_tx_bytes,
+            })
+            time.sleep(0.5)
 
     def _udp_rx_loop(self) -> None:
         assert self._udp is not None
@@ -151,6 +192,7 @@ class SerialMavlinkBridge:
             except Exception:
                 break
             if data:
+                self._udp_rx_bytes += len(data)
                 self._write_serial(data)
 
     def _handle_mavlink_msg(self, msg: Any) -> None:
@@ -233,18 +275,21 @@ class SerialMavlinkBridge:
             elif ftype == rc.MSG_ACK:
                 ack = rc.parse_ack(body)
                 if ack:
-                    ev = self._pending_acks.get(frame["seq"])
-                    if ev:
-                        ev.set()
+                    entry = self._pending_acks.get(frame["seq"])
+                    if entry:
+                        entry["ack"] = ack
+                        entry["ev"].set()
                     self._on_event({"kind": "ack", "data": ack})
 
-    def send_command(self, cmd_id: int) -> None:
-        """Send a TUNNEL command in the background with up to 3 retries if unacked."""
+    def _next_seq(self) -> int:
         self._seq = (self._seq + 1) & 0xFF
-        seq = self._seq
-        payload = rc.make_cmd(cmd_id, seq)
-        padded = list(payload) + [0] * (rc.TUNNEL_MAX_PAYLOAD - len(payload))
-        pkt = self._mav_tx.tunnel_encode(
+        return self._seq
+
+    def _pack_tunnel(self, payload: bytes) -> bytes:
+        padded = list(payload[: rc.TUNNEL_MAX_PAYLOAD])
+        if len(padded) < rc.TUNNEL_MAX_PAYLOAD:
+            padded.extend([0] * (rc.TUNNEL_MAX_PAYLOAD - len(padded)))
+        return self._mav_tx.tunnel_encode(
             1,
             rc.COMP_PI_BRIDGE,
             rc.TUNNEL_PAYLOAD_TYPE,
@@ -252,46 +297,255 @@ class SerialMavlinkBridge:
             padded,
         ).pack(self._mav_tx)
 
-        ack_ev = threading.Event()
-        self._pending_acks[seq] = ack_ev
+    def _send_tunnel_and_wait(
+        self,
+        payload: bytes,
+        seq: int,
+        label: str,
+        retries: int = 3,
+        timeout: float = 0.7,
+    ) -> Tuple[bool, str]:
+        pkt = self._pack_tunnel(payload)
+        ev = threading.Event()
+        entry: Dict[str, Any] = {"ev": ev, "ack": None}
+        self._pending_acks[seq] = entry
+        try:
+            for attempt in range(retries):
+                if not self._running:
+                    return False, "Disconnected"
+                self._write_serial(pkt)
+                if ev.wait(timeout=timeout):
+                    ack = entry.get("ack") or {}
+                    return bool(ack.get("ok", False)), str(ack.get("note", ""))
+                if attempt < retries - 1:
+                    self._on_event({
+                        "kind": "info",
+                        "text": f"Retrying {label} ({attempt + 2}/{retries})...",
+                    })
+            return False, f"No ACK from Pi Bridge for {label}"
+        finally:
+            self._pending_acks.pop(seq, None)
 
-        def _send_with_retry() -> None:
+    def send_command(
+        self,
+        cmd_id: int,
+        args_dict: Optional[Dict[str, Any]] = None,
+        flags: int = 0,
+    ) -> None:
+        """Send a TUNNEL command (with optional JSON CLI args) in the background."""
+
+        def _worker() -> None:
+            label = rc.CMD_NAMES.get(cmd_id, str(cmd_id))
+            if args_dict is None:
+                seq = self._next_seq()
+                ok, note = self._send_tunnel_and_wait(
+                    rc.make_cmd_ex(cmd_id, seq, flags=flags), seq, label
+                )
+                if not ok:
+                    self._on_event({"kind": "error", "text": note})
+                return
+
+            json_str = json.dumps(args_dict, separators=(",", ":"))
+            json_bytes = json_str.encode("utf-8")
+            if len(json_bytes) <= rc.MAX_BODY_SIZE - 1:
+                seq = self._next_seq()
+                ok, note = self._send_tunnel_and_wait(
+                    rc.make_cmd_ex(cmd_id, seq, flags=flags, arg_text=json_str),
+                    seq,
+                    label,
+                )
+                if not ok:
+                    self._on_event({"kind": "error", "text": note})
+                return
+
+            # Multi-frame compressed args transfer when >123 bytes
+            crc = zlib.crc32(json_bytes) & 0xFFFFFFFF
+            compressed = zlib.compress(json_bytes, level=9)
+            chunks = [
+                compressed[i : i + rc.MAX_BODY_SIZE]
+                for i in range(0, len(compressed), rc.MAX_BODY_SIZE)
+            ]
+            meta_seq = self._next_seq()
+            ok, note = self._send_tunnel_and_wait(
+                rc.make_args_meta(cmd_id, len(chunks), crc, seq=meta_seq),
+                meta_seq,
+                f"{label} ARGS_META",
+            )
+            if not ok:
+                self._on_event({"kind": "error", "text": note})
+                return
+
+            for idx, chunk in enumerate(chunks):
+                c_seq = self._next_seq()
+                ok, note = self._send_tunnel_and_wait(
+                    rc.make_args_chunk(idx, chunk, seq=c_seq),
+                    c_seq,
+                    f"{label} ARGS {idx + 1}/{len(chunks)}",
+                )
+                if not ok:
+                    self._on_event({"kind": "error", "text": note})
+                    return
+
+            seq = self._next_seq()
+            ok, note = self._send_tunnel_and_wait(
+                rc.make_cmd_ex(cmd_id, seq, flags=flags | rc.FLAG_USE_STAGED_ARGS),
+                seq,
+                label,
+            )
+            if not ok:
+                self._on_event({"kind": "error", "text": note})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def upload_kml(self, file_path: str) -> None:
+        """Compress and upload a .kml file to /home/sarx/Desktop/sgc/pi_scripts on the Pi."""
+
+        def _worker() -> None:
+            filename = os.path.basename(file_path)
             try:
-                for attempt in range(3):
-                    if not self._running:
-                        return
-                    self._write_serial(pkt)
-                    if ack_ev.wait(timeout=0.6):
-                        return
-                    if attempt < 2:
-                        self._on_event({
-                            "kind": "info",
-                            "text": f"Retrying {rc.CMD_NAMES.get(cmd_id, cmd_id)} ({attempt + 2}/3)...",
-                        })
-                self._on_event({
-                    "kind": "error",
-                    "text": f"No ACK from Pi Bridge for {rc.CMD_NAMES.get(cmd_id, cmd_id)}",
-                })
-            finally:
-                self._pending_acks.pop(seq, None)
+                with open(file_path, "rb") as f:
+                    raw = f.read()
+            except Exception as exc:
+                self._on_event({"kind": "kml_done", "ok": False, "note": f"Read failed: {exc}", "filename": filename})
+                return
 
-        threading.Thread(target=_send_with_retry, daemon=True).start()
+            crc = zlib.crc32(raw) & 0xFFFFFFFF
+            compressed = zlib.compress(raw, level=9)
+            chunks = [
+                compressed[i : i + rc.MAX_BODY_SIZE]
+                for i in range(0, len(compressed), rc.MAX_BODY_SIZE)
+            ] or [b""]
+
+            self._on_event({"kind": "info", "text": f"Uploading {filename} ({len(chunks)} chunks)..."})
+            meta_seq = self._next_seq()
+            ok, note = self._send_tunnel_and_wait(
+                rc.make_kml_meta(filename, len(chunks), crc, seq=meta_seq),
+                meta_seq,
+                f"KML_META ({filename})",
+                retries=4,
+                timeout=0.9,
+            )
+            if not ok:
+                self._on_event({"kind": "kml_done", "ok": False, "note": note, "filename": filename})
+                return
+
+            for idx, chunk in enumerate(chunks):
+                c_seq = self._next_seq()
+                ok, note = self._send_tunnel_and_wait(
+                    rc.make_kml_chunk(idx, chunk, seq=c_seq),
+                    c_seq,
+                    f"KML {idx + 1}/{len(chunks)}",
+                    retries=4,
+                    timeout=0.9,
+                )
+                if not ok:
+                    self._on_event({"kind": "kml_done", "ok": False, "note": note, "filename": filename})
+                    return
+                self._on_event({
+                    "kind": "info",
+                    "text": f"Uploading {filename}: {idx + 1}/{len(chunks)} chunks",
+                })
+
+            self._on_event({"kind": "kml_done", "ok": True, "note": note, "filename": filename})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+class FlagEditorDialog(tk.Toplevel):
+    """Modal dialog to edit CLI flags; unchecked or blank flags are omitted."""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        title: str,
+        spec: list,
+        current_values: Dict[str, Any],
+        on_apply: Callable[[Dict[str, Any]], None],
+    ) -> None:
+        super().__init__(parent)
+        self.title(title)
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        self._spec = spec
+        self._on_apply = on_apply
+        self._rows: Dict[str, Tuple[tk.BooleanVar, tk.StringVar, str]] = {}
+
+        body = ttk.Frame(self, padding=10)
+        body.pack(fill="both", expand=True)
+
+        ttk.Label(
+            body,
+            text="Only checked flags with non-empty values are passed to the Pi script.",
+            foreground="#555555",
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+
+        for r_idx, (flag, kind, _def_en, def_val, help_txt) in enumerate(spec, start=1):
+            is_set = flag in current_values and current_values[flag] is not None
+            en_var = tk.BooleanVar(value=is_set)
+            val_str = str(current_values[flag]) if is_set else str(def_val)
+            val_var = tk.StringVar(value=val_str)
+
+            chk = ttk.Checkbutton(body, text=flag, variable=en_var)
+            chk.grid(row=r_idx, column=0, sticky="w", padx=(0, 8), pady=2)
+
+            if kind == "bool":
+                ttk.Label(body, text="(boolean flag)", foreground="#666666").grid(
+                    row=r_idx, column=1, sticky="w", padx=(0, 8), pady=2
+                )
+            else:
+                ent = ttk.Entry(body, textvariable=val_var, width=26)
+                ent.grid(row=r_idx, column=1, sticky="w", padx=(0, 8), pady=2)
+
+            ttk.Label(body, text=help_txt, foreground="#555555").grid(
+                row=r_idx, column=2, sticky="w", pady=2
+            )
+            self._rows[flag] = (en_var, val_var, kind)
+
+        btns = ttk.Frame(body)
+        btns.grid(row=len(spec) + 1, column=0, columnspan=3, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Apply", command=self._apply).pack(side="right")
+
+    def _apply(self) -> None:
+        out: Dict[str, Any] = {}
+        for flag, (en_var, val_var, kind) in self._rows.items():
+            if not en_var.get():
+                continue
+            if kind == "bool":
+                out[flag] = True
+                continue
+            text = val_var.get().strip()
+            if text == "":
+                continue
+            out[flag] = text
+        self._on_apply(out)
+        self.destroy()
 
 
 class GroundLauncherApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("SARX Drone — Ground Station Launcher")
-        self.root.geometry("1120x760")
-        self.root.minsize(900, 620)
+        self.root.geometry("1160x820")
+        self.root.minsize(940, 680)
 
         self.bridge: Optional[SerialMavlinkBridge] = None
         self.events: "queue.Queue[Dict[str, Any]]" = queue.Queue()
         self._last_pi_hb = 0.0
         self._last_fc_hb = 0.0
 
+        # Active flag dicts: only keys present here are emitted (unset flags are omitted)
+        self._scout_flags: Dict[str, Any] = {
+            flag: val for flag, _k, en, val, _h in rc.SCOUT_FLAG_SPEC if en and val != ""
+        }
+        self._mission_flags: Dict[str, Any] = {
+            flag: val for flag, _k, en, val, _h in rc.MISSION_FLAG_SPEC if en and val != ""
+        }
+
         self._build_ui()
         self._refresh_ports()
+        self._update_cmd_previews()
         self.root.after(100, self._poll_events)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -333,6 +587,9 @@ class GroundLauncherApp:
         self.bridge_note_lbl = ttk.Label(link_frame, text="", foreground="#333333")
         self.bridge_note_lbl.pack(side="left", padx=(0, 16))
 
+        self.io_stats_lbl = ttk.Label(link_frame, text="MP UDP: 0/0 B", foreground="#555555")
+        self.io_stats_lbl.pack(side="right", padx=(12, 0))
+
         ttk.Label(
             link_frame,
             text="Mission Planner: Connect via UDP -> 14550",
@@ -370,13 +627,23 @@ class GroundLauncherApp:
         scout_card = ttk.LabelFrame(ctrl_frame, text="1. Vision Detection (pi_scout_runner.py)")
         scout_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
 
-        self.scout_status_lbl = ttk.Label(scout_card, text="Status: UNKNOWN", font=("Segoe UI", 10, "bold"))
-        self.scout_status_lbl.pack(anchor="w", padx=10, pady=(4, 4))
+        scout_top = ttk.Frame(scout_card)
+        scout_top.pack(fill="x", padx=10, pady=(4, 2))
+        self.scout_status_lbl = ttk.Label(scout_top, text="Status: UNKNOWN", font=("Segoe UI", 10, "bold"))
+        self.scout_status_lbl.pack(side="left")
+        ttk.Button(
+            scout_top, text="Edit Flags...", command=self._edit_scout_flags
+        ).pack(side="right")
+
+        self.scout_preview_lbl = ttk.Label(
+            scout_card, text="", font=("Consolas", 8), foreground="#555555", wraplength=500
+        )
+        self.scout_preview_lbl.pack(anchor="w", padx=10, pady=(0, 4))
 
         scout_btns = ttk.Frame(scout_card)
         scout_btns.pack(fill="x", padx=10, pady=(0, 6))
         self.start_scout_btn = ttk.Button(
-            scout_btns, text="Start Vision", command=lambda: self._send_cmd(rc.CMD_START_SCOUT)
+            scout_btns, text="Start Vision", command=self._start_scout
         )
         self.start_scout_btn.pack(side="left", expand=True, fill="x", padx=(0, 4))
         self.stop_scout_btn = ttk.Button(
@@ -388,13 +655,50 @@ class GroundLauncherApp:
         mission_card = ttk.LabelFrame(ctrl_frame, text="2. Person-Detect Mission (saketh.py)")
         mission_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
 
-        self.mission_status_lbl = ttk.Label(mission_card, text="Status: UNKNOWN", font=("Segoe UI", 10, "bold"))
-        self.mission_status_lbl.pack(anchor="w", padx=10, pady=(4, 4))
+        mission_top = ttk.Frame(mission_card)
+        mission_top.pack(fill="x", padx=10, pady=(4, 2))
+        self.mission_status_lbl = ttk.Label(mission_top, text="Status: UNKNOWN", font=("Segoe UI", 10, "bold"))
+        self.mission_status_lbl.pack(side="left")
+        ttk.Button(
+            mission_top, text="Edit All Flags...", command=self._edit_mission_flags
+        ).pack(side="right")
+
+        # Quick Mission Controls: --kml, Upload KML, --delay, --dry-run
+        mission_opts = ttk.Frame(mission_card)
+        mission_opts.pack(fill="x", padx=10, pady=(2, 4))
+
+        ttk.Label(mission_opts, text="KML:").pack(side="left")
+        self.kml_var = tk.StringVar(value=str(self._mission_flags.get("--kml", "")))
+        self.kml_var.trace_add("write", lambda *_: self._on_quick_mission_change())
+        ttk.Entry(mission_opts, textvariable=self.kml_var, width=20).pack(side="left", padx=(3, 4))
+
+        self.upload_kml_btn = ttk.Button(
+            mission_opts, text="Upload KML...", command=self._browse_and_upload_kml
+        )
+        self.upload_kml_btn.pack(side="left", padx=(0, 8))
+
+        ttk.Label(mission_opts, text="Delay (s):").pack(side="left")
+        self.delay_var = tk.StringVar(value=str(self._mission_flags.get("--delay", "")))
+        self.delay_var.trace_add("write", lambda *_: self._on_quick_mission_change())
+        ttk.Entry(mission_opts, textvariable=self.delay_var, width=5).pack(side="left", padx=(3, 8))
+
+        self.dry_run_var = tk.BooleanVar(value=bool(self._mission_flags.get("--dry-run", False)))
+        ttk.Checkbutton(
+            mission_opts,
+            text="Dry Run (--dry-run)",
+            variable=self.dry_run_var,
+            command=self._on_quick_mission_change,
+        ).pack(side="left")
+
+        self.mission_preview_lbl = ttk.Label(
+            mission_card, text="", font=("Consolas", 8), foreground="#555555", wraplength=500
+        )
+        self.mission_preview_lbl.pack(anchor="w", padx=10, pady=(0, 4))
 
         mission_btns = ttk.Frame(mission_card)
         mission_btns.pack(fill="x", padx=10, pady=(0, 6))
         self.start_mission_btn = ttk.Button(
-            mission_btns, text="Start Mission", command=lambda: self._send_cmd(rc.CMD_START_MISSION)
+            mission_btns, text="Start Mission", command=self._start_mission
         )
         self.start_mission_btn.pack(side="left", expand=True, fill="x", padx=(0, 4))
         self.stop_mission_btn = ttk.Button(
@@ -467,8 +771,114 @@ class GroundLauncherApp:
             self.stop_scout_btn,
             self.start_mission_btn,
             self.stop_mission_btn,
+            self.upload_kml_btn,
         ):
             btn.configure(state=state)
+
+    def _edit_scout_flags(self) -> None:
+        def _apply(new_flags: Dict[str, Any]) -> None:
+            self._scout_flags = new_flags
+            self._update_cmd_previews()
+
+        FlagEditorDialog(
+            self.root,
+            "Vision Detection Flags (pi_scout_runner.py)",
+            rc.SCOUT_FLAG_SPEC,
+            self._scout_flags,
+            _apply,
+        )
+
+    def _edit_mission_flags(self) -> None:
+        def _apply(new_flags: Dict[str, Any]) -> None:
+            self._mission_flags = new_flags
+            self.kml_var.set(str(new_flags.get("--kml", "")))
+            self.delay_var.set(str(new_flags.get("--delay", "")))
+            self.dry_run_var.set(bool(new_flags.get("--dry-run", False)))
+            self._update_cmd_previews()
+
+        FlagEditorDialog(
+            self.root,
+            "Person-Detect Mission Flags (saketh.py)",
+            rc.MISSION_FLAG_SPEC,
+            self._mission_flags,
+            _apply,
+        )
+
+    def _on_quick_mission_change(self) -> None:
+        if not hasattr(self, "mission_preview_lbl"):
+            return
+        kml = self.kml_var.get().strip()
+        if kml:
+            self._mission_flags["--kml"] = kml
+        else:
+            self._mission_flags.pop("--kml", None)
+
+        delay = self.delay_var.get().strip()
+        if delay:
+            self._mission_flags["--delay"] = delay
+        else:
+            self._mission_flags.pop("--delay", None)
+
+        if self.dry_run_var.get():
+            self._mission_flags["--dry-run"] = True
+        else:
+            self._mission_flags.pop("--dry-run", None)
+
+        self._update_cmd_previews()
+
+    def _update_cmd_previews(self) -> None:
+        try:
+            scout_args = rc.build_flag_args(rc.SCOUT_FLAG_SPEC, self._scout_flags)
+        except Exception as exc:
+            scout_args = [f"<invalid: {exc}>"]
+        try:
+            mission_args = rc.build_flag_args(rc.MISSION_FLAG_SPEC, self._mission_flags)
+        except Exception as exc:
+            mission_args = [f"<invalid: {exc}>"]
+        self.scout_preview_lbl.configure(
+            text="Cmd: pi_scout_runner.py " + " ".join(scout_args)
+        )
+        self.mission_preview_lbl.configure(
+            text="Cmd: saketh.py " + " ".join(mission_args)
+        )
+
+    def _browse_and_upload_kml(self) -> None:
+        if not self.bridge:
+            return
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Select KML file to upload to Pi (/home/sarx/Desktop/sgc/pi_scripts)",
+            filetypes=[("KML files", "*.kml"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        self.upload_kml_btn.configure(state="disabled")
+        self.bridge.upload_kml(path)
+
+    def _start_scout(self) -> None:
+        if not self.bridge:
+            return
+        try:
+            rc.build_flag_args(rc.SCOUT_FLAG_SPEC, self._scout_flags)
+        except ValueError as exc:
+            self._set_note(f"[Vision] Invalid flag value: {exc}")
+            return
+        self._set_note("Sending START_SCOUT...")
+        self.bridge.send_command(rc.CMD_START_SCOUT, args_dict=dict(self._scout_flags))
+
+    def _start_mission(self) -> None:
+        if not self.bridge:
+            return
+        try:
+            rc.build_flag_args(rc.MISSION_FLAG_SPEC, self._mission_flags)
+        except ValueError as exc:
+            self._set_note(f"[Mission] Invalid flag value: {exc}")
+            return
+        if "--kml" not in self._mission_flags:
+            self._set_note("[Mission] --kml is required before starting mission.")
+            return
+        self._set_note("Sending START_MISSION...")
+        self.bridge.send_command(rc.CMD_START_MISSION, args_dict=dict(self._mission_flags))
 
     def _toggle_connect(self) -> None:
         if self.bridge is not None:
@@ -592,6 +1002,17 @@ class GroundLauncherApp:
                 d = ev["data"]
                 tag = "OK" if d["ok"] else "ERR"
                 self._set_note(f"[Bridge {tag}] {d['note']}")
+            elif kind == "stats":
+                self.io_stats_lbl.configure(
+                    text=f"MP UDP RX/TX: {ev['udp_rx']}/{ev['udp_tx']} B | Ser: {ev['ser_rx']}/{ev['ser_tx']} B"
+                )
+            elif kind == "kml_done":
+                self.upload_kml_btn.configure(state="normal" if self.bridge else "disabled")
+                if ev["ok"]:
+                    self.kml_var.set(ev["filename"])
+                    self._set_note(f"[KML OK] {ev['note']}")
+                else:
+                    self._set_note(f"[KML ERR] {ev['note']}")
             elif kind in ("error", "info"):
                 self._set_note(ev["text"])
 

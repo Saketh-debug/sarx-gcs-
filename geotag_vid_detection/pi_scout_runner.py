@@ -476,8 +476,17 @@ class PiScoutPipeline:
             print("\n[!] SIGTERM received, shutting down cleanly...")
             self.running = False
 
+        def _handle_sigint(signum, frame):
+            if self.running:
+                print("\n[!] SIGINT received, finishing frame and shutting down cleanly...")
+                self.running = False
+            else:
+                raise KeyboardInterrupt
+
         prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGTERM, _handle_sigterm)
+        signal.signal(signal.SIGINT, _handle_sigint)
 
         frame_count = 0
         t_start = time.time()
@@ -642,6 +651,7 @@ class PiScoutPipeline:
             print("\n[!] User interrupted mission.")
         finally:
             signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
             self.shutdown()
 
     def _export_live_survivors(self, survivors: List[SurvivorTarget]):

@@ -15,6 +15,7 @@ Streams stdout/stderr lines and process status back to the Ground Station.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import queue
 import shlex
@@ -59,6 +60,7 @@ class ManagedProcess:
         self.tmux_session = tmux_session or name
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._stopping = False
         self.last_exit_code: Optional[int] = None
 
     def _tmux_exists(self) -> bool:
@@ -99,8 +101,7 @@ class ManagedProcess:
                 inner_cmd = (
                     f"cd {shlex.quote(self.cwd)} && "
                     f"PYTHONUNBUFFERED=1 {quoted} 2>&1 | tee {shlex.quote(log_path)}; "
-                    f"echo \"[{self.name} exited with code ${{PIPESTATUS[0]}}]\" | tee -a {shlex.quote(log_path)}; "
-                    f"exec bash"
+                    f"echo \"[{self.name} exited with code ${{PIPESTATUS[0]}}]\" | tee -a {shlex.quote(log_path)}"
                 )
                 shell_cmd = f"bash -lc {shlex.quote(inner_cmd)}"
                 res = subprocess.run(
@@ -139,7 +140,7 @@ class ManagedProcess:
             ).start()
             return True, f"Started {self.name} (pid={proc.pid})"
 
-    def stop(self) -> Tuple[bool, str]:
+    def stop(self, graceful_timeout: float = 15.0) -> Tuple[bool, str]:
         if self.use_tmux:
             if not self._tmux_exists():
                 return False, f"{self.name} is not running"
@@ -148,7 +149,7 @@ class ManagedProcess:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            deadline = time.time() + 3.0
+            deadline = time.time() + graceful_timeout
             while time.time() < deadline:
                 if not self._tmux_exists():
                     return True, f"Stopped {self.name} (tmux '{self.tmux_session}')"
@@ -158,29 +159,48 @@ class ManagedProcess:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            return True, f"Killed tmux '{self.tmux_session}'"
+            return True, f"Killed tmux '{self.tmux_session}' after timeout"
 
         with self._lock:
             proc = self._proc
             if proc is None or proc.poll() is not None:
                 return False, f"{self.name} is not running"
+            if self._stopping:
+                return True, f"{self.name} is already stopping"
+            self._stopping = True
 
         try:
             # Send SIGINT first so saketh.py / pi_scout_runner.py clean up safely
+            # (flush VideoWriter, stop camera/MAVLink) without corrupting MP4s.
             sig = signal.SIGINT if os.name == "posix" else signal.CTRL_C_EVENT
             proc.send_signal(sig)
             try:
-                proc.wait(timeout=3.0)
+                proc.wait(timeout=graceful_timeout)
             except subprocess.TimeoutExpired:
                 proc.terminate()
                 try:
-                    proc.wait(timeout=2.0)
+                    proc.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
         except Exception as exc:
             return False, f"Error stopping {self.name}: {exc}"
+        finally:
+            with self._lock:
+                self._stopping = False
 
         return True, f"Stopped {self.name}"
+
+    def stop_async(self, graceful_timeout: float = 15.0) -> Tuple[bool, str]:
+        """Trigger graceful stop in a background thread so TUNNEL ACK returns immediately."""
+        if not self.is_running():
+            return False, f"{self.name} is not running"
+        with self._lock:
+            if self._stopping:
+                return True, f"{self.name} is already stopping..."
+        threading.Thread(
+            target=self.stop, args=(graceful_timeout,), daemon=True
+        ).start()
+        return True, f"Stopping {self.name}..."
 
     def _enqueue_log(self, text: str) -> None:
         text = text.strip()
@@ -288,12 +308,70 @@ class KmlReceiver:
         return True, True, f"Saved {saved_name} ({len(raw)} bytes)"
 
 
+class ArgsReceiver:
+    """Reassembles zlib-compressed JSON CLI args for CMD_START_SCOUT / CMD_START_MISSION."""
+
+    def __init__(self) -> None:
+        self._target_cmd: Optional[int] = None
+        self._total: int = 0
+        self._crc: int = 0
+        self._chunks: Dict[int, bytes] = {}
+        self.staged: Dict[int, dict] = {}
+
+    def on_meta(self, meta: dict) -> Tuple[bool, str]:
+        self._target_cmd = int(meta["target_cmd"])
+        self._total = int(meta["total_chunks"])
+        self._crc = int(meta["crc32"])
+        self._chunks = {}
+        if self._total <= 0:
+            return False, "Invalid args chunk count"
+        return True, f"Ready for args ({self._total} chunks)"
+
+    def on_chunk(self, chunk: dict) -> Tuple[bool, bool, str]:
+        """Returns (done, ok, note)."""
+        if self._target_cmd is None or self._total <= 0:
+            return False, False, "No active args upload"
+        idx = int(chunk["chunk_idx"])
+        if idx < 0 or idx >= self._total:
+            return False, False, f"Args chunk {idx} out of range"
+        self._chunks[idx] = chunk["data"]
+        if len(self._chunks) < self._total:
+            return False, True, f"Args chunk {idx + 1}/{self._total}"
+
+        compressed = b"".join(self._chunks[i] for i in range(self._total))
+        try:
+            raw = zlib.decompress(compressed)
+        except Exception as exc:
+            self._target_cmd = None
+            return True, False, f"Args decompress failed: {exc}"
+        if (zlib.crc32(raw) & 0xFFFFFFFF) != self._crc:
+            self._target_cmd = None
+            return True, False, "Args CRC mismatch"
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            self._target_cmd = None
+            return True, False, f"Args JSON invalid: {exc}"
+        if not isinstance(obj, dict):
+            self._target_cmd = None
+            return True, False, "Args JSON must be object"
+
+        self.staged[self._target_cmd] = obj
+        tcmd = self._target_cmd
+        self._target_cmd = None
+        return True, True, f"Staged args for {rc.CMD_NAMES.get(tcmd, tcmd)}"
+
+    def pop_staged(self, cmd_id: int) -> Optional[dict]:
+        return self.staged.pop(cmd_id, None)
+
+
 class PiCommandBridge:
     def __init__(self, conn_str: str, base_dir: str, use_tmux: bool = False) -> None:
         self.conn_str = conn_str
         self.base_dir = os.path.abspath(os.path.expanduser(base_dir))
         self.use_tmux = use_tmux
         self.kml_rx = KmlReceiver(os.path.join(self.base_dir, "pi_scripts"))
+        self.args_rx = ArgsReceiver()
         self.master = mavutil.mavlink_connection(
             conn_str,
             source_system=1,
@@ -310,6 +388,25 @@ class PiCommandBridge:
         venv_py3 = os.path.join(self.base_dir, ".venv", "bin", "python3")
         py_scout = venv_py if os.path.isfile(venv_py) else sys.executable
         py_mission = venv_py3 if os.path.isfile(venv_py3) else py_scout
+
+        self._scout_base = [
+            py_scout,
+            "-u",
+            "pi_scout_runner.py",
+            "--port",
+            "udpin:127.0.0.1:14551",
+            "--ctrl-port",
+            "14560",
+        ]
+        self._mission_base = [
+            py_mission,
+            "-u",
+            "saketh.py",
+            "--conn",
+            "udpin:127.0.0.1:14552",
+            "--vision-port",
+            "14560",
+        ]
 
         self.scout = ManagedProcess(
             name="pi_scout_runner",
@@ -420,6 +517,26 @@ class PiCommandBridge:
             self.send_tunnel(rc.make_ack(rc.CMD_KML_UPLOAD, seq, ok, note))
             return
 
+        if ftype == rc.MSG_ARGS_META:
+            meta = rc.parse_args_meta(frame["body"])
+            if not meta:
+                self.send_tunnel(rc.make_ack(rc.CMD_ARGS_UPLOAD, seq, False, "Bad args meta"))
+                return
+            ok, note = self.args_rx.on_meta(meta)
+            print(f"[bridge] ARGS_META -> ok={ok}: {note}")
+            self.send_tunnel(rc.make_ack(rc.CMD_ARGS_UPLOAD, seq, ok, note))
+            return
+
+        if ftype == rc.MSG_ARGS_CHUNK:
+            chunk = rc.parse_args_chunk(frame)
+            if not chunk:
+                return
+            done, ok, note = self.args_rx.on_chunk(chunk)
+            if done or not ok:
+                print(f"[bridge] ARGS_CHUNK -> done={done} ok={ok}: {note}")
+            self.send_tunnel(rc.make_ack(rc.CMD_ARGS_UPLOAD, seq, ok, note))
+            return
+
         if ftype != rc.MSG_CMD:
             return
         parsed = rc.parse_cmd_ex(frame["body"])
@@ -441,22 +558,29 @@ class PiCommandBridge:
         print(f"[bridge] Received {rc.CMD_NAMES.get(cmd_id, cmd_id)} (seq={seq}, flags={flags}, arg={arg!r})")
 
         if cmd_id == rc.CMD_START_SCOUT:
-            cmd = list(self.scout.cmd)
-            if flags & rc.FLAG_SCOUT_STANDBY:
+            cmd = self._build_start_cmd(
+                cmd_id, flags, arg, self._scout_base, rc.SCOUT_FLAG_SPEC, self.scout.cmd
+            )
+            if flags & rc.FLAG_SCOUT_STANDBY and "--standby" not in cmd:
                 cmd.append("--standby")
+            print(f"[bridge] Scout cmd: {' '.join(cmd)}")
             ok, note = self.scout.start(cmd_override=cmd)
         elif cmd_id == rc.CMD_STOP_SCOUT:
-            ok, note = self.scout.stop()
+            ok, note = self.scout.stop_async(graceful_timeout=15.0)
         elif cmd_id == rc.CMD_START_MISSION:
-            cmd = list(self.mission.cmd)
-            if arg:
-                kml_path = self._resolve_kml_path(arg)
-                if "--kml" in cmd:
-                    idx = cmd.index("--kml")
-                    cmd[idx + 1] = kml_path
+            cmd = self._build_start_cmd(
+                cmd_id,
+                flags,
+                arg,
+                self._mission_base,
+                rc.MISSION_FLAG_SPEC,
+                self.mission.cmd,
+                legacy_arg_key="--kml",
+            )
+            print(f"[bridge] Mission cmd: {' '.join(cmd)}")
             ok, note = self.mission.start(cmd_override=cmd)
         elif cmd_id == rc.CMD_STOP_MISSION:
-            ok, note = self.mission.stop()
+            ok, note = self.mission.stop_async(graceful_timeout=15.0)
         elif cmd_id == rc.CMD_GET_STATUS:
             ok, note = True, "Status"
         else:
@@ -465,6 +589,39 @@ class PiCommandBridge:
         print(f"[bridge] -> ok={ok}: {note}")
         self.send_tunnel(rc.make_ack(cmd_id, seq, ok, note))
         self.send_status()
+
+    def _build_start_cmd(
+        self,
+        cmd_id: int,
+        flags: int,
+        arg: str,
+        base_cmd: list[str],
+        spec: list,
+        fallback_cmd: list[str],
+        legacy_arg_key: Optional[str] = None,
+    ) -> list[str]:
+        """Resolve dynamic CLI flags from staged/inline JSON or fall back to defaults."""
+        args_dict: Optional[dict] = None
+        if flags & rc.FLAG_USE_STAGED_ARGS:
+            args_dict = self.args_rx.pop_staged(cmd_id)
+        elif arg.startswith("{"):
+            try:
+                loaded = json.loads(arg)
+                if isinstance(loaded, dict):
+                    args_dict = loaded
+            except Exception:
+                args_dict = None
+
+        if args_dict is not None:
+            return list(base_cmd) + rc.build_flag_args(
+                spec, args_dict, path_resolver=self._resolve_kml_path
+            )
+
+        cmd = list(fallback_cmd)
+        if arg and legacy_arg_key and legacy_arg_key in cmd:
+            idx = cmd.index(legacy_arg_key)
+            cmd[idx + 1] = self._resolve_kml_path(arg)
+        return cmd
 
     def _heartbeat_and_status_loop(self) -> None:
         while self._running:
