@@ -145,7 +145,7 @@ def build_dataset(
             continue
         cap = cv2.VideoCapture(str(vp))
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        for fidx in range(0, total, 6):
+        for fidx in range(0, total, 12):
             cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -255,18 +255,22 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Fine-tune YOLO26n for nadir rotation-invariant survivor detection")
     p.add_argument("--weights", default=str(ROOT / "models" / "yolo26n.pt"))
     p.add_argument("--work-dir", default=str(ROOT / ".finetune_work"))
-    p.add_argument("--epochs", type=int, default=8)
+    p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--imgsz", type=int, default=640)
     p.add_argument("--batch", type=int, default=8)
+    p.add_argument("--freeze", type=int, default=10, help="Freeze backbone layers to preserve close-up/general recall")
     p.add_argument("--out-pt", default=str(ROOT / "models" / "yolo26n_nadir.pt"))
-    p.add_argument("--export-ncnn", action="store_true", help="Also export fine-tuned weights to models/yolo26n_ncnn_model")
+    p.add_argument("--export-ncnn", action="store_true", help="Also export fine-tuned weights to NCNN and ONNX")
     args = p.parse_args()
 
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
+    pi_out = ROOT.parent.parent / "pi_outputs"
     videos = [
         ROOT / "output" / "2026-12-10_11-40-22" / "2026-12-10_11-40-22.mp4",
         ROOT / "output" / "2026-12-10_11-32-09" / "2026-12-10_11-32-09.mp4",
+        pi_out / "2026-12-10_09-10-46" / "2026-12-10_09-10-46.mp4",
+        pi_out / "2026-12-10_09-58-45" / "2026-12-10_09-58-45.mp4",
     ]
     data_yaml = build_dataset(work_dir, Path(args.weights), videos)
 
@@ -277,6 +281,7 @@ def main() -> None:
         epochs=args.epochs,
         imgsz=args.imgsz,
         batch=args.batch,
+        freeze=args.freeze,
         device="cpu",
         workers=4,
         project=str(work_dir / "runs"),
@@ -285,10 +290,10 @@ def main() -> None:
         degrees=180.0,
         flipud=0.5,
         fliplr=0.5,
-        scale=0.5,
+        scale=0.6,
         mosaic=0.7,
         hsv_v=0.35,
-        lr0=0.002,
+        lr0=0.001,
         patience=5,
         verbose=True,
     )
@@ -304,8 +309,10 @@ def main() -> None:
 
     if args.export_ncnn:
         ft = YOLO(str(out_pt))
-        exported = Path(ft.export(format="ncnn", imgsz=args.imgsz))
-        print(f"[finetune] Exported NCNN -> {exported}")
+        exported_ncnn = Path(ft.export(format="ncnn", imgsz=args.imgsz))
+        print(f"[finetune] Exported NCNN -> {exported_ncnn}")
+        exported_onnx = Path(ft.export(format="onnx", imgsz=args.imgsz))
+        print(f"[finetune] Exported ONNX -> {exported_onnx}")
 
 
 if __name__ == "__main__":
