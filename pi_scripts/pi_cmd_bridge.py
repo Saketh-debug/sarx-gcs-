@@ -47,6 +47,7 @@ STALE_FLIGHT_SCRIPTS = (
     "payload_delivery.py",
     "yaw_takeoff.py",
     "guided.py",
+    "detect_and_land.py",
 )
 _EXIT_CODE_RE = re.compile(r"\[.+? exited with code (-?\d+)\]")
 

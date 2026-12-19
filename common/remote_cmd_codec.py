@@ -405,6 +405,7 @@ MISSION_SCRIPTS = (
     "saketh_person_servo.py",
     "scout_sweep.py",
     "payload_delivery.py",
+    "detect_and_land.py",
 )
 DEFAULT_MISSION_SCRIPT = "saketh.py"
 
@@ -533,6 +534,26 @@ def get_scout_flag_spec(script_name: str) -> list:
     return SCOUT_FLAG_SPEC
 
 
+DETECT_LAND_FLAG_SPEC = [
+    ("--kml", "str", True, "cricket_ground.kml", "Ordered search-path KML filename"),
+    ("--alt", "float", True, "15", "Cruise/search altitude (m)"),
+    ("--delay", "int", True, "10", "Countdown timer before launch (s)"),
+    ("--vision-port", "int", True, "14560", "pi_scout_runner UDP control port"),
+    ("--dry-run", "bool", False, "1", "Dry-run: parse KML & check vision link only"),
+    ("--land-offset-m", "float", False, "0.0", "Land this many m SHORT of geotag (0 = land on it)"),
+    ("--launch", "str", False, "", "Optional launch coord 'lat,lon' (no-detection land point)"),
+    ("--accept-radius", "float", False, "2.5", "Waypoint/landing acceptance radius (m)"),
+    ("--dwell", "float", False, "0.0", "Pause at each path waypoint (s)"),
+    ("--settle", "float", False, "2.0", "Hover-settle over landing point before LAND (s)"),
+    ("--allow-no-vision", "bool", False, "1", "Continue if vision process is not responding"),
+    ("--min-sats", "int", False, "8", "Min GPS satellites for prearm"),
+    ("--max-hdop", "float", False, "2.0", "Max GPS HDOP for prearm"),
+    ("--min-battery", "int", False, "15", "Abort if battery <= this percent"),
+    ("--max-wp-dist", "float", False, "2000.0", "Max waypoint distance (m)"),
+    ("--max-alt", "float", False, "120.0", "Max allowed altitude (m)"),
+]
+
+
 def get_mission_flag_spec(script_name: str) -> list:
     """Return the CLI flag specification for the selected mission script."""
     name = script_name.strip()
@@ -544,6 +565,8 @@ def get_mission_flag_spec(script_name: str) -> list:
         return SCOUT_SWEEP_FLAG_SPEC
     if name == "payload_delivery.py":
         return PAYLOAD_DELIVERY_FLAG_SPEC
+    if name == "detect_and_land.py":
+        return DETECT_LAND_FLAG_SPEC
     return MISSION_FLAG_SPEC
 
 
