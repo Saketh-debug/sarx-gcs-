@@ -1,5 +1,5 @@
 # Python bytecode and caches
-**/__pycache__/
+__pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
@@ -24,11 +24,23 @@ node_modules/
 build/
 dist/
 
-# Output folders & logs
+# Run outputs, snapshots & logs
 output/
-**/output/
+ground_station/snapshots/
 *.log
 *.tmp
-geotag_vid_detection/output/
-ground_station/snapshots/
+
+
+# Test video datasets (too large for git)
+geotag_vid_detection/tools/calib_images/
+geotag_vid_detection/models/yolo26n_960_ncnn_model/
+geotag_vid_detection/models/yolo26n_1280_ncnn_model/
+geotag_vid_detection/data/*.mp4
+geotag_vid_detection/data/*.webm
+
+# OS & IDE files
 .DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
