@@ -3,6 +3,7 @@
     python3 tools/tag_report.py output/<run>                        # tag scatter by heading
     python3 tools/tag_report.py output/<run> --truth LAT,LON        # error against a surveyed point
     python3 tools/tag_report.py output/<run> --still                # drone not moving: GPS and height
+    python3 tools/tag_report.py output/<run> --heights              # height over the run
 
 --truth keeps only tags within --near metres of the point, so use it with one person.
 Uses detections.jsonl for tags and gps.jsonl / altitude.jsonl for --still.
@@ -52,7 +53,16 @@ def main():
     ap.add_argument("--truth", help="surveyed position as LAT,LON")
     ap.add_argument("--near", type=float, default=5.0, help="with --truth, ignore tags further than this (m)")
     ap.add_argument("--still", action="store_true", help="report GPS and height scatter for a parked drone")
+    ap.add_argument("--heights", action="store_true", help="list the height over the run")
     args = ap.parse_args()
+    if args.heights:
+        rows = read(os.path.join(args.run, "altitude.jsonl"))
+        step = max(1, len(rows) // 40)
+        print(f"{len(rows)} height rows, showing every {step}:")
+        for i in range(0, len(rows), step):
+            note = "  (default, not measured)" if rows[i]["using_defaults"] else ""
+            print(f"  row {i:6d}: {rows[i]['altitude_agl_m']:6.2f} m{note}")
+        return
     truth = tuple(map(float, args.truth.split(","))) if args.truth else None
 
     if args.still:

@@ -39,6 +39,7 @@ except ImportError:
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common"))
 import remote_cmd_codec as rc  # noqa: E402
+from test_page import TestPage  # noqa: E402
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -927,8 +928,16 @@ class GroundLauncherApp:
             val_lbl.pack()
             self._tlm_labels[key] = val_lbl
 
+        # --- Two pages below the shared connection and telemetry bars ---
+        notebook = ttk.Notebook(self.root)
+        notebook.pack(fill="both", expand=True, padx=8, pady=4)
+        flight_page = ttk.Frame(notebook)
+        self.test_page = TestPage(notebook, self)
+        notebook.add(flight_page, text="Flight")
+        notebook.add(self.test_page, text="Tests")
+
         # --- Two script control cards ---
-        ctrl_frame = ttk.Frame(self.root)
+        ctrl_frame = ttk.Frame(flight_page)
         ctrl_frame.pack(fill="x", **pad)
         ctrl_frame.columnconfigure(0, weight=1)
         ctrl_frame.columnconfigure(1, weight=1)
@@ -1035,7 +1044,7 @@ class GroundLauncherApp:
         self.stop_mission_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
 
         # --- Main body: Logs + Messages (left) | Live Video Preview (right) ---
-        main_pane = ttk.PanedWindow(self.root, orient="horizontal")
+        main_pane = ttk.PanedWindow(flight_page, orient="horizontal")
         main_pane.pack(fill="both", expand=True, **pad)
 
         left_pane = ttk.Frame(main_pane)
@@ -1197,6 +1206,7 @@ class GroundLauncherApp:
             self.upload_kml_btn,
         ):
             btn.configure(state=state)
+        self.test_page.set_connected(enabled)
 
     def _edit_scout_flags(self) -> None:
         def _apply(new_flags: Dict[str, Any]) -> None:
@@ -1467,6 +1477,7 @@ class GroundLauncherApp:
                 self._append_widget(self.msg_text, ev["text"], top=True)
             elif kind == "status":
                 st = ev["data"]
+                self.test_page.show_status(st)
                 s_txt = "RUNNING" if st["scout_running"] else (
                     f"STOPPED (exit {st['scout_code']})" if st["scout_code"] is not None else "STOPPED"
                 )
@@ -1483,12 +1494,11 @@ class GroundLauncherApp:
                 )
             elif kind == "log":
                 d = ev["data"]
-                target_widget = (
-                    self.scout_log_text
-                    if d["target"] == rc.TARGET_SCOUT
-                    else self.mission_log_text
-                )
-                self._append_widget(target_widget, d["line"])
+                if d["target"] == rc.TARGET_SCOUT:
+                    self._append_widget(self.scout_log_text, d["line"])
+                    self.test_page.add_vision(d["line"])
+                else:
+                    self._append_widget(self.mission_log_text, d["line"])
             elif kind == "ack":
                 d = ev["data"]
                 tag = "OK" if d["ok"] else "ERR"
@@ -1498,6 +1508,7 @@ class GroundLauncherApp:
                     cid = d.get("cmd_id")
                     if cid in (rc.CMD_START_SCOUT, rc.CMD_STOP_SCOUT):
                         self._append_widget(self.scout_log_text, msg_line)
+                        self.test_page.add_vision(msg_line)
                     elif cid in (rc.CMD_START_MISSION, rc.CMD_STOP_MISSION):
                         self._append_widget(self.mission_log_text, msg_line)
             elif kind == "stats":
@@ -1511,6 +1522,10 @@ class GroundLauncherApp:
                     self._set_note(f"[KML OK] {ev['note']}")
                 else:
                     self._set_note(f"[KML ERR] {ev['note']}")
+            elif kind == "local_log":
+                self.test_page.add_result(ev["line"])
+            elif kind == "local_done":
+                self.test_page.local_finished()
             elif kind == "video_scan":
                 self._scanning_cams = False
                 self.scan_cam_btn.configure(state="normal")
@@ -1711,6 +1726,7 @@ class GroundLauncherApp:
         self.root.after(33, self._poll_video)
 
     def _on_close(self) -> None:
+        self.test_page.stop_local()
         self._stop_video()
         self._close_video_popout()
         if self.bridge is not None:
