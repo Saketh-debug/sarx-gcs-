@@ -42,6 +42,9 @@ class Telemetry:
     gps_hdop: Optional[float] = None
     gps_timestamp_utc: Optional[str] = None
     attitude_timestamp_utc: Optional[str] = None
+    vel_north_mps: Optional[float] = None
+    vel_east_mps: Optional[float] = None
+    vel_down_mps: Optional[float] = None
 
 
 @dataclass
@@ -86,6 +89,7 @@ class Detection:
     frame_idx: int
     timestamp: float
     track_id: Optional[int] = None
+    ground_latlon: Optional[Tuple[float, float]] = None  # anchor projected to the ground
 
 
 @dataclass
@@ -99,6 +103,7 @@ class Geotag:
     elevation_agl_m: float = 0.0        # Ground elevation relative to drone takeoff
     confidence: float = 1.0
     ray_grazing_angle_deg: float = 0.0  # Angle between ray and ground surface
+    error_m: Optional[float] = None     # Estimated one-sigma horizontal error
 
 
 @dataclass
@@ -114,6 +119,7 @@ class SurvivorTarget:
     active_track_ids: List[int] = field(default_factory=list)
     observations: List[Tuple[float, float, float]] = field(default_factory=list) # (lat, lon, weight)
     using_defaults: bool = False
+    estimated_error_m: Optional[float] = None
     image_timestamp_utc: Optional[str] = None
     gps_timestamp_utc: Optional[str] = None
     drone_lat_deg: Optional[float] = None

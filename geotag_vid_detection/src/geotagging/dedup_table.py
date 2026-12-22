@@ -146,7 +146,8 @@ class GlobalSurvivorTable:
                 last_detected_ts=timestamp,
                 detection_count=1,
                 active_track_ids=[track_id] if track_id is not None else [],
-                observations=[(geotag.latitude, geotag.longitude, geotag.confidence)],
+                observations=[(geotag.latitude, geotag.longitude, self._weight(geotag))],
+                estimated_error_m=geotag.error_m,
                 using_defaults=using_defaults,
                 image_timestamp_utc=image_timestamp_utc,
                 gps_timestamp_utc=telemetry.gps_timestamp_utc if telemetry else None,
@@ -166,6 +167,13 @@ class GlobalSurvivorTable:
         return None
 
     @staticmethod
+    def _weight(geotag: Geotag) -> float:
+        """Inverse variance when an error estimate exists, else grazing-angle confidence."""
+        if geotag.error_m:
+            return 1.0 / geotag.error_m ** 2
+        return max(0.01, float(geotag.confidence) ** 2)
+
+    @staticmethod
     def _make_detection_record(
         geotag: Geotag,
         frame_idx: Optional[int] = None,
@@ -182,6 +190,7 @@ class GlobalSurvivorTable:
             "predicted_human_lon_deg": geotag.longitude,
             "grazing_angle_deg": geotag.ray_grazing_angle_deg,
             "ground_range_m": geotag.distance_from_drone_m,
+            "estimated_error_m": geotag.error_m,
             "confidence": detection_confidence if detection_confidence is not None else geotag.confidence,
         }
         if telemetry is not None:
@@ -241,7 +250,7 @@ class GlobalSurvivorTable:
             survivor.detection_records.append(record)
 
         # Weight proportional to confidence squared (grazing angle geometry)
-        weight = max(0.01, float(geotag.confidence)**2)
+        weight = self._weight(geotag)
         survivor.observations.append((geotag.latitude, geotag.longitude, weight))
 
         # Recompute optimal weighted centroid
@@ -249,6 +258,10 @@ class GlobalSurvivorTable:
         if total_weight > 0:
             survivor.latitude = sum(obs[0] * obs[2] for obs in survivor.observations) / total_weight
             survivor.longitude = sum(obs[1] * obs[2] for obs in survivor.observations) / total_weight
+            if geotag.error_m:
+                # Typical error of the tags used. Deliberately does not shrink with more
+                # tags, because compass, mount and height errors do not average out.
+                survivor.estimated_error_m = math.sqrt(len(survivor.observations) / total_weight)
 
     def get_confirmed_survivors(self) -> List[SurvivorTarget]:
         """Returns list of all unique confirmed survivors."""

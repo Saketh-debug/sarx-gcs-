@@ -9,6 +9,7 @@ import time
 import math
 import glob
 import threading
+import dataclasses
 from collections import deque
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
@@ -92,7 +93,10 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
 
         # Latest telemetry snapshot & short ring buffer for frame-timestamp matching
         self._latest_telemetry: Optional[Telemetry] = None
-        self._telemetry_history: deque = deque(maxlen=100)
+        self._telemetry_history: deque = deque(maxlen=200)
+        # Raw samples per stream, for interpolating to a frame's time
+        self._attitude_history: deque = deque(maxlen=200)  # (time, roll, pitch, yaw)
+        self._position_history: deque = deque(maxlen=100)  # (time, lat, lon, height, vn, ve, vd)
 
         # Internal state registers (dynamically updated from real sensors)
         self._lat: float = origin_lat
@@ -104,6 +108,7 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
         self._yaw_deg: float = 0.0
         self._hdg_deg: Optional[float] = None
         self._ground_speed: float = default_speed_mps
+        self._velocity_ned: Optional[tuple] = None
         self._gps_fix_type: Optional[int] = None
         self._satellites: int = 0
         self._gps_hdop: Optional[float] = None
@@ -432,6 +437,9 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
             gps_hdop=self._gps_hdop if fix_fresh else None,
             gps_timestamp_utc=gps_ts,
             attitude_timestamp_utc=att_ts,
+            vel_north_mps=self._velocity_ned[0] if pos_fresh and self._velocity_ned else None,
+            vel_east_mps=self._velocity_ned[1] if pos_fresh and self._velocity_ned else None,
+            vel_down_mps=self._velocity_ned[2] if pos_fresh and self._velocity_ned else None,
         )
 
     def _run_receiver(self):
@@ -504,6 +512,7 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                         self._yaw_deg = math.degrees(msg.yaw) % 360.0
                         self._attitude_time = now_mono
                         self._attitude_utc_timestamp = utc_now
+                        self._attitude_history.append((now, self._roll_deg, self._pitch_deg, self._yaw_deg))
                         self._warned_missing_streams.discard("ATTITUDE")
                         updated = True
 
@@ -527,6 +536,10 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                         self._position_time = now_mono
                         self._gps_utc_timestamp = utc_now
                         self._ground_speed = math.sqrt(vx * vx + vy * vy)
+                        self._velocity_ned = (vx, vy, getattr(msg, "vz", 0) / 100.0)
+                        self._position_history.append(
+                            (now, lat_deg, lon_deg, max(0.0, rel_alt_m), *self._velocity_ned)
+                        )
                         # Store compass heading separately as yaw fallback without clobbering ATTITUDE.yaw
                         if msg.hdg != 65535:
                             self._hdg_deg = (msg.hdg / 100.0) % 360.0
@@ -565,8 +578,43 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                 return self._build_snapshot(time.time())
             return self._latest_telemetry
 
+    def _interpolate(self, history: deque, when: float, angles: tuple = ()) -> Optional[list]:
+        """Values of one stream at `when`, or None if `when` is not bracketed by samples."""
+        later = None
+        for sample in reversed(history):
+            if sample[0] <= when:
+                if later is None or later[0] - sample[0] > self.stale_timeout_s:
+                    return None
+                f = (when - sample[0]) / (later[0] - sample[0]) if later[0] > sample[0] else 0.0
+                out = []
+                for i, (a, b) in enumerate(zip(sample[1:], later[1:])):
+                    step = b - a
+                    if i in angles:  # go the short way round
+                        step = (step + 180.0) % 360.0 - 180.0
+                    out.append(a + f * step)
+                return out
+            later = sample
+        return None
+
+    def _at_time(self, telem: Telemetry, when: float) -> Telemetry:
+        """Replaces live fields with values interpolated to `when` (caller holds the lock)."""
+        if telem.using_defaults:
+            return telem
+        changes = {}
+        att = self._interpolate(self._attitude_history, when, angles=(0, 2))
+        if att:
+            changes.update(roll_deg=att[0], pitch_deg=att[1], yaw_deg=att[2] % 360.0)
+        pos = self._interpolate(self._position_history, when)
+        if pos:
+            lat, lon, alt, vn, ve, vd = pos
+            changes.update(
+                latitude=lat, longitude=lon, altitude_agl=alt, ground_speed=math.hypot(vn, ve),
+                vel_north_mps=vn, vel_east_mps=ve, vel_down_mps=vd,
+            )
+        return dataclasses.replace(telem, timestamp=when, **changes) if changes else telem
+
     def get_telemetry_at(self, target_timestamp: float) -> Optional[Telemetry]:
-        """Returns the telemetry sample closest in time to target_timestamp, or stale-gated default."""
+        """Telemetry interpolated to target_timestamp, else the closest sample or a stale-gated default."""
         with self._lock:
             if not self._telemetry_history:
                 if self.is_connected or self._position_time is not None or self._attitude_time is not None:
@@ -581,7 +629,7 @@ class PixhawkMavlinkReader(BaseTelemetryReader):
                 self._position_time is not None or self._attitude_time is not None
             ):
                 return self._build_snapshot(target_timestamp)
-            return closest
+            return self._at_time(closest, target_timestamp)
 
     def get_telemetry_for_frame(self, frame_idx: int, timestamp: float) -> Optional[Telemetry]:
         telem = self.get_latest_telemetry()

@@ -94,8 +94,13 @@ class CameraModel:
         calibration_file: str | Path,
         width: int,
         height: int,
+        flip_vertical: bool = False,
     ) -> "CameraModel":
-        """Loads K (3x3) and D (>=4) from a YAML calibration file."""
+        """Loads K (3x3) and D (>=4) from a YAML calibration file.
+
+        K is rescaled if the frame has the calibrated aspect ratio at another size.
+        flip_vertical: frames are flipped top-to-bottom but the calibration images were not.
+        """
         path = Path(calibration_file)
         with path.open(encoding="utf-8") as f:
             calibration = yaml.safe_load(f)
@@ -105,6 +110,18 @@ class CameraModel:
         distortion = np.asarray(calibration["D"], dtype=np.float64).reshape(-1)
         if matrix.shape != (3, 3) or distortion.size < 4:
             raise ValueError(f"Invalid K or D dimensions in calibration file: {path}")
+        cal_w, cal_h = calibration.get("image_width"), calibration.get("image_height")
+        if cal_w and cal_h and (int(cal_w), int(cal_h)) != (width, height):
+            if abs(width / height - cal_w / cal_h) > 0.01:
+                raise ValueError(
+                    f"Calibration is for {cal_w}x{cal_h} but frames are {width}x{height} "
+                    "(different aspect ratio, so it cannot be rescaled)."
+                )
+            matrix = np.diag([width / cal_w, height / cal_h, 1.0]) @ matrix
+        if flip_vertical:
+            matrix[1, 2] = (height - 1) - matrix[1, 2]
+            distortion = distortion.copy()
+            distortion[2] = -distortion[2]  # p1 changes sign when y is mirrored
         return cls(
             width=width,
             height=height,

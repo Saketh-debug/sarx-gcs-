@@ -34,6 +34,7 @@ class ThreadedCamera:
         analogue_gain: float = 0.0,
         invert_vertical: bool = False,
         backend: str = "auto",
+        sensor_size: Optional[Tuple[int, int]] = None,
     ):
         backend_norm = str(backend or "auto").lower()
         if backend_norm not in {"auto", "opencv", "picamera2"}:
@@ -52,6 +53,10 @@ class ThreadedCamera:
         self.exposure_mode = str(exposure_mode or "sport").lower()
         self.analogue_gain = float(analogue_gain)
         self.invert_vertical = bool(invert_vertical)
+        # CSI sensor readout mode. It fixes the crop (and so the field of view), so it
+        # must match the mode the camera was calibrated in.
+        self.sensor_size = tuple(sensor_size) if sensor_size else None
+        self.sensor_mode_applied: Optional[Tuple[int, int]] = None
 
         self.cap: Optional[cv2.VideoCapture] = None
         self._picam2 = None
@@ -99,20 +104,27 @@ class ThreadedCamera:
                 except Exception:
                     self._hw_vflip = False
             sensor_modes = getattr(picam2, "sensor_modes", None) or []
-            if any(m.get("size") == (self.target_width, self.target_height) for m in sensor_modes):
+            wanted = getattr(self, "sensor_size", None)
+            available = [m.get("size") for m in sensor_modes]
+            if wanted:
+                if wanted not in available:
+                    raise RuntimeError(f"sensor mode {wanted} not available (have {available})")
+                config_kwargs["sensor"] = {"output_size": wanted}
+            elif (self.target_width, self.target_height) in available:
                 config_kwargs["sensor"] = {"output_size": (self.target_width, self.target_height)}
             config = picam2.create_preview_configuration(**config_kwargs)
             picam2.configure(config)
             self._apply_picamera2_controls(picam2)
             picam2.start()
-            initial_frame = picam2.capture_array()
+            initial_frame, initial_time = self._capture_picam2(picam2)
             if initial_frame is not None and initial_frame.size > 0:
                 initial_frame = self._orient_frame(initial_frame)
                 self._picam2 = picam2
+                self.sensor_mode_applied = wanted
                 self._backend = "picamera2"
                 self._latest_frame = initial_frame
                 self._frame_idx = 1
-                self._last_frame_time = time.time()
+                self._last_frame_time = initial_time
                 self.actual_width = initial_frame.shape[1]
                 self.actual_height = initial_frame.shape[0]
                 self.actual_fps = self.target_fps
@@ -144,6 +156,9 @@ class ThreadedCamera:
                     "--flush",
                     "-o", "-",
                 ]
+                wanted = getattr(self, "sensor_size", None)
+                if wanted:
+                    cmd.extend(["--mode", f"{wanted[0]}:{wanted[1]}"])
                 if self.shutter_us > 0:
                     cmd.extend(["--shutter", str(self.shutter_us)])
                     if self.analogue_gain > 0:
@@ -169,6 +184,7 @@ class ThreadedCamera:
                 if frame is not None:
                     frame = self._orient_frame(frame)
                     self._rpicam_proc = proc
+                    self.sensor_mode_applied = wanted
                     self._backend = "rpicam"
                     self._latest_frame = frame
                     self._frame_idx = 1
@@ -192,6 +208,32 @@ class ThreadedCamera:
                 print(f"[Camera] {rpicam_bin} initialization failed: {e}")
 
         return False
+
+    @staticmethod
+    def _exposure_time(metadata: Dict[str, Any], now: float, boot_now: float) -> float:
+        """Wall-clock time of mid-exposure from libcamera metadata, else `now`."""
+        stamp = metadata.get("SensorTimestamp")  # ns since boot, first row exposed
+        if not isinstance(stamp, int):
+            return now
+        age = boot_now - stamp / 1e9
+        if not 0.0 <= age <= 1.0:  # not on the clock we assumed
+            return now
+        return now - age + metadata.get("ExposureTime", 0) / 2e6
+
+    @classmethod
+    def _capture_picam2(cls, picam2) -> Tuple[Optional[np.ndarray], float]:
+        """One frame and the time it was taken."""
+        boot_clock = getattr(time, "CLOCK_BOOTTIME", None)
+        if boot_clock is not None:
+            request = picam2.capture_request()
+            try:
+                frame = request.make_array("main")
+                metadata = request.get_metadata()
+            finally:
+                request.release()
+            if isinstance(frame, np.ndarray):
+                return frame, cls._exposure_time(metadata, time.time(), time.clock_gettime(boot_clock))
+        return picam2.capture_array(), time.time()
 
     @staticmethod
     def _close_picam2(picam2) -> None:
@@ -377,10 +419,11 @@ class ThreadedCamera:
         while self._running:
             frame = None
             ret = False
+            taken_at = None
 
             if self._backend == "picamera2" and self._picam2 is not None:
                 try:
-                    frame = self._picam2.capture_array()
+                    frame, taken_at = self._capture_picam2(self._picam2)
                     ret = frame is not None and frame.size > 0
                 except Exception:
                     ret = False
@@ -408,7 +451,7 @@ class ThreadedCamera:
             with self._lock:
                 self._latest_frame = frame
                 self._frame_idx += 1
-                self._last_frame_time = time.time()
+                self._last_frame_time = taken_at or time.time()
 
     def read_latest(self) -> Tuple[bool, Optional[np.ndarray], int, float]:
         """

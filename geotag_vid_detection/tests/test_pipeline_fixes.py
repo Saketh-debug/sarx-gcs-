@@ -65,8 +65,10 @@ class TestPipelineFixes(unittest.TestCase):
         cfg = load_yaml_config("config/scout_config.yaml")
         self.assertEqual(cfg["camera"]["width"], 1280)
         self.assertEqual(cfg["camera"]["height"], 720)
-        self.assertEqual(cfg["detection"]["target_fps"], 5.5)
-        self.assertAlmostEqual(cfg["camera"]["hfov_deg"], 94.4)
+        self.assertEqual(cfg["detection"]["target_fps"], 6)
+        self.assertAlmostEqual(cfg["camera"]["hfov_deg"], 62.7)
+        self.assertEqual((cfg["camera"]["sensor_width"], cfg["camera"]["sensor_height"]), (1920, 1080))
+        self.assertEqual(cfg["camera"]["calibration_file"], "camera_calibration_new.yaml")
         self.assertEqual(cfg["camera"]["shutter_us"], 0)
         self.assertEqual(cfg["camera"]["exposure_mode"], "sport")
         self.assertEqual(cfg["camera"]["analogue_gain"], 0.0)
@@ -334,7 +336,7 @@ class TestPipelineFixes(unittest.TestCase):
             self.assertAlmostEqual(snap_no_att.yaw_deg, 135.5)
             self.assertAlmostEqual(snap_no_att.roll_deg, 0.0)
             self.assertAlmostEqual(snap_no_att.pitch_deg, 0.0)
-            self.assertEqual(reader.get_defaulted_fields(), ["attitude"])
+            self.assertEqual(reader._defaulted_fields, {"attitude"})
 
             # ATTITUDE arrives -> ATTITUDE.yaw takes precedence over _hdg_deg, defaulted_fields == []
             reader._roll_deg = 2.0
@@ -344,7 +346,7 @@ class TestPipelineFixes(unittest.TestCase):
             snap_live = reader._build_snapshot(_time.time(), now_mono=now_mono)
             self.assertFalse(snap_live.using_defaults)
             self.assertAlmostEqual(snap_live.yaw_deg, 142.25)
-            self.assertEqual(reader.get_defaulted_fields(), [])
+            self.assertEqual(reader._defaulted_fields, set())
 
     def test_mavlink_explicit_udp_port_retains_full_timeout(self):
         reader = PixhawkMavlinkReader(connection_string="udpin:127.0.0.1:14551", timeout_s=10.0)

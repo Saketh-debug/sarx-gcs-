@@ -21,9 +21,15 @@ class TelemetryParameterLogger:
         self._flush_interval = max(1, int(flush_interval))
         self._write_count = 0
         self._closed = False
+        self._detections: List[Dict[str, Any]] = []
+
+    def log_detection(self, row: Dict[str, Any]) -> None:
+        """One row per person detection, written to detections.jsonl."""
+        if not self._closed:
+            self._detections.append(row)
 
     def _flush(self) -> None:
-        for name, records in self._records.items():
+        for name, records in [*self._records.items(), ("detections", self._detections)]:
             if not records:
                 continue
             jsonl_path = self.run_dir / f"{name}.jsonl"

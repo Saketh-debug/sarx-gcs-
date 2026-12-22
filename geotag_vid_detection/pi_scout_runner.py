@@ -46,6 +46,7 @@ from src.detection.onnx_detector import OnnxPersonDetector
 from src.detection.ncnn_detector import NcnnPersonDetector
 from src.tracking.tracker import MultiObjectTracker
 from src.geotagging.dedup_table import GlobalSurvivorTable, SurvivorTarget
+from src.geotagging.uncertainty import ErrorModel
 from src.telemetry.mavlink_reader import PixhawkMavlinkReader
 from src.telemetry.param_logger import TelemetryParameterLogger
 from src.camera.threaded_capture import ThreadedCamera
@@ -118,10 +119,16 @@ class PiScoutPipeline:
         self.camera_yaw_deg = float(cam.get("mount_yaw_deg", 0.0))
         self.hfov_deg = float(cam.get("hfov_deg", 62.2))
         self.calibration_file = cam.get("calibration_file")
+        sw, sh = cam.get("sensor_width"), cam.get("sensor_height")
+        self.sensor_size = (int(sw), int(sh)) if sw and sh else None
         self.shutter_us = int(cam.get("shutter_us", 0))
         self.exposure_mode = str(cam.get("exposure_mode", "sport"))
         self.analogue_gain = float(cam.get("analogue_gain", 0.0))
         self.invert_vertical = bool(cam.get("invert_vertical", False))
+
+        # Subtracted from each frame's time; set it to the delay measured in test 8
+        self.camera_time_offset_s = float(cam.get("time_offset_s", 0.0))
+        self.error_model = ErrorModel(**cfg.get("uncertainty", {}))
 
         # Detection settings
         det = cfg.get("detection", {})
@@ -147,6 +154,10 @@ class PiScoutPipeline:
             raise ValueError(
                 f"geotagging.anchor_mode must be 'bottom_center', 'center', or 'auto', got {self.anchor_mode_cfg!r}"
             )
+
+        trk = cfg.get("tracking", {})
+        self.ground_gate_m = float(trk.get("ground_gate_m", 2.0))
+        self.max_target_speed_mps = float(trk.get("max_target_speed_mps", 3.0))
 
         # Output settings: each active detection/recording session gets a unique timestamped subfolder
         out = cfg.get("output", {})
@@ -261,6 +272,59 @@ class PiScoutPipeline:
             return "center" if self.camera_tilt_deg <= -75.0 else "bottom_center"
         return self.anchor_mode_cfg
 
+    def _new_tracker(self) -> MultiObjectTracker:
+        return MultiObjectTracker(
+            iou_threshold=0.25,
+            min_hits_to_confirm=self.min_detections,
+            anchor_mode=self._anchor_mode,
+            ground_gate_m=self.ground_gate_m,
+            max_target_speed_mps=self.max_target_speed_mps,
+        )
+
+    def _anchor_pixel(self, det):
+        return det.bbox.center if self._anchor_mode == "center" else det.bbox.bottom_center
+
+    def _log_detections(self, detections, frame_idx, frame_time, utc, telem, geotags, skip_reason):
+        """Writes one detections.jsonl row per detection, tagged or not."""
+        logger = self.param_logger
+        if logger is None:
+            return
+        for det in detections:
+            u, v = self._anchor_pixel(det)
+            b = det.bbox
+            geotag = geotags.get(id(det))
+            tagged = geotag is not None and skip_reason is None
+            logger.log_detection({
+                "frame_id": frame_idx,
+                "frame_time": frame_time,
+                "frame_utc": utc,
+                "telemetry_time": telem.timestamp,
+                "track_id": det.track_id,
+                "confidence": round(b.confidence, 3),
+                "bbox": [round(b.xmin, 1), round(b.ymin, 1), round(b.xmax, 1), round(b.ymax, 1)],
+                "anchor_u": round(u, 1),
+                "anchor_v": round(v, 1),
+                "image_size": [self._frame_width, self._frame_height],
+                "roll_deg": telem.roll_deg,
+                "pitch_deg": telem.pitch_deg,
+                "yaw_deg": telem.yaw_deg,
+                "altitude_agl_m": telem.altitude_agl,
+                "altitude_source": telem.altitude_source,
+                "drone_lat_deg": telem.latitude,
+                "drone_lon_deg": telem.longitude,
+                "vel_north_mps": telem.vel_north_mps,
+                "vel_east_mps": telem.vel_east_mps,
+                "vel_down_mps": telem.vel_down_mps,
+                "gps_satellites": telem.gps_satellites,
+                "gps_hdop": telem.gps_hdop,
+                "using_defaults": telem.using_defaults,
+                "human_lat_deg": geotag.latitude if tagged else None,
+                "human_lon_deg": geotag.longitude if tagged else None,
+                "grazing_angle_deg": round(geotag.ray_grazing_angle_deg, 1) if geotag else None,
+                "estimated_error_m": round(geotag.error_m, 2) if tagged and geotag.error_m else None,
+                "skip_reason": skip_reason or (None if geotag else "outside_range_or_grazing"),
+            })
+
     def initialize(self):
         print("\n" + "=" * 78)
         print(" INITIALIZING PI SCOUT EMBEDDED PIPELINE")
@@ -278,7 +342,19 @@ class PiScoutPipeline:
             analogue_gain=self.analogue_gain,
             invert_vertical=self.invert_vertical,
             backend=self.camera_backend,
+            sensor_size=self.sensor_size,
         )
+        if (
+            self.calibration_file
+            and self.sensor_size
+            and not self.camera.is_video_file
+            and self.camera.sensor_mode_applied != self.sensor_size
+        ):
+            self.camera.stop()
+            raise RuntimeError(
+                f"Camera is not running in sensor mode {self.sensor_size[0]}x{self.sensor_size[1]}, "
+                "which the calibration requires. Use the CSI camera, or pass --calibration \"\"."
+            )
         self.camera.start()
         
         # Camera sensor warm-up (wait up to 2.5s for first valid frame)
@@ -323,7 +399,9 @@ class PiScoutPipeline:
             if not os.path.isabs(cal_path) and not os.path.exists(cal_path):
                 cal_path = os.path.join(os.path.dirname(__file__), cal_path)
             print(f"[4/5] Initializing Ray-Cast Engine from calibration: {cal_path} (Cam Tilt: {self.camera_tilt_deg}°)...")
-            cam_model = CameraModel.from_calibration_file(cal_path, width=width, height=height)
+            cam_model = CameraModel.from_calibration_file(
+                cal_path, width=width, height=height, flip_vertical=self.invert_vertical
+            )
         else:
             print(f"[4/5] Initializing Ray-Cast Engine (FOV: {self.hfov_deg}°, Cam Tilt: {self.camera_tilt_deg}°, Min Grazing: {self.min_grazing_angle_deg}°)...")
             cam_model = CameraModel(width=width, height=height, hfov_deg=self.hfov_deg)
@@ -338,11 +416,7 @@ class PiScoutPipeline:
 
         # 5. Tracker & Deduplication Table
         print(f"[5/5] Initializing Tracker ({self._anchor_mode}) & Survivor Dedup Table (Radius: {self.dedup_radius_m}m)...")
-        self.tracker = MultiObjectTracker(
-            iou_threshold=0.25,
-            min_hits_to_confirm=self.min_detections,
-            anchor_mode=self._anchor_mode,
-        )
+        self.tracker = self._new_tracker()
         self.survivor_table = GlobalSurvivorTable(
             dedup_radius_m=self.dedup_radius_m,
             min_detections_to_confirm=self.min_detections,
@@ -376,11 +450,7 @@ class PiScoutPipeline:
             raw_stem, raw_ext = os.path.splitext(video_name)
             self.raw_video_out_path = os.path.join(self.output_dir, f"{raw_stem}_raw{raw_ext}")
 
-            self.tracker = MultiObjectTracker(
-                iou_threshold=0.25,
-                min_hits_to_confirm=self.min_detections,
-                anchor_mode=self._anchor_mode,
-            )
+            self.tracker = self._new_tracker()
             self.survivor_table = GlobalSurvivorTable(
                 dedup_radius_m=self.dedup_radius_m,
                 min_detections_to_confirm=self.min_detections,
@@ -556,8 +626,9 @@ class PiScoutPipeline:
 
                 frame_count += 1
                 try:
+                    f_time -= self.camera_time_offset_s
                     timestamp = f_time - t_start
-                    frame_timestamp_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+                    frame_timestamp_utc = datetime.fromtimestamp(f_time, timezone.utc).isoformat(timespec="milliseconds")
 
                     # 2. Fetch Pixhawk Telemetry synced to frame capture timestamp
                     telem = self.mavlink.get_telemetry_at(f_time)
@@ -581,25 +652,38 @@ class PiScoutPipeline:
                     # 3. Detect Persons
                     detections = self.detector.detect(frame, frame_idx=frame_count, timestamp=timestamp)
 
-                    # 4. Multi-Object Tracking across consecutive frames
-                    active_tracks = self.tracker.update(detections, frame_count)
-
-                    # 5. Ray-Casting & Spatial Deduplication (skip during steep banked turns)
-                    confirmed_in_frame = []
-                    attitude_stable = (
-                        abs(telem.roll_deg) <= self.max_bank_deg
-                        and abs(telem.pitch_deg) <= self.max_pitch_deg
-                    )
-                    if attitude_stable:
-                        for track in active_tracks:
+                    # Project every detection to the ground. Never from default telemetry.
+                    geotags = {}
+                    if not telem.using_defaults:
+                        for det in detections:
+                            u, v = self._anchor_pixel(det)
                             geotag = self.engine.pixel_to_geotag(
-                                track.smooth_u,
-                                track.smooth_v,
-                                telem,
-                                custom_mount_pitch_deg=self.camera_tilt_deg,
+                                u, v, telem, custom_mount_pitch_deg=self.camera_tilt_deg
                             )
                             if geotag:
-                                det_conf = track.history[-1].bbox.confidence if track.history else geotag.confidence
+                                geotag.error_m = self.error_model.estimate(geotag, telem)
+                                geotags[id(det)] = geotag
+                                det.ground_latlon = (geotag.latitude, geotag.longitude)
+
+                    # 4. Multi-Object Tracking (ground distance, pixel IoU if unprojected)
+                    active_tracks = self.tracker.update(detections, frame_count)
+
+                    # 5. Spatial Deduplication (skip default telemetry and steep banked turns)
+                    confirmed_in_frame = []
+                    if telem.using_defaults:
+                        skip_reason = "default_telemetry"
+                    elif (
+                        abs(telem.roll_deg) > self.max_bank_deg
+                        or abs(telem.pitch_deg) > self.max_pitch_deg
+                    ):
+                        skip_reason = "attitude_limit"
+                    else:
+                        skip_reason = None
+                    if skip_reason is None:
+                        for track in active_tracks:
+                            det = track.history[-1]
+                            geotag = geotags.get(id(det))
+                            if geotag:
                                 survivor = self.survivor_table.process_geotag(
                                     geotag,
                                     timestamp,
@@ -608,9 +692,14 @@ class PiScoutPipeline:
                                     frame_idx=frame_count,
                                     telemetry=telem,
                                     image_timestamp_utc=frame_timestamp_utc,
-                                    detection_confidence=det_conf,
+                                    detection_confidence=det.bbox.confidence,
                                 )
                                 confirmed_in_frame.append((track, geotag, survivor))
+
+                    self._log_detections(
+                        detections, frame_count, f_time, frame_timestamp_utc,
+                        telem, geotags, skip_reason,
+                    )
 
                     # 6. Check for newly confirmed survivors and broadcast (throttled updates)
                     confirmed_survivors = self.survivor_table.get_confirmed_survivors()
@@ -621,6 +710,7 @@ class PiScoutPipeline:
                                 f"\033[92m[SURVIVOR CONFIRMED] ID: #{c.survivor_id:02d} | "
                                 f"GPS: ({c.latitude:.7f}, {c.longitude:.7f}) | "
                                 f"Conf: {c.confidence:.2f} | Detections: {c.detection_count} | "
+                                f"Error: ~{c.estimated_error_m or 0:.1f} m | "
                                 f"Defaults: {c.using_defaults}\033[0m"
                             )
                         last_survivor_count = len(confirmed_survivors)
@@ -672,6 +762,7 @@ class PiScoutPipeline:
                             else []
                         )
                         telem_mode = f"DEFAULT({','.join(reasons)})" if reasons else "DEFAULT"
+                        telem_mode += " - TAGGING OFF"
                     else:
                         telem_mode = "LIVE"
                     print(
@@ -705,6 +796,7 @@ class PiScoutPipeline:
                 "first_seen": round(s.first_detected_ts, 2),
                 "last_seen": round(s.last_detected_ts, 2),
                 "using_defaults": s.using_defaults,
+                "estimated_error_m": round(s.estimated_error_m, 2) if s.estimated_error_m else None,
                 "detections": s.detection_records,
             }
             for s in survivors
@@ -719,7 +811,7 @@ class PiScoutPipeline:
             writer = csv.writer(f)
             writer.writerow([
                 "id", "latitude", "longitude", "confidence", "detections",
-                "first_seen", "last_seen", "using_defaults",
+                "first_seen", "last_seen", "using_defaults", "estimated_error_m",
             ])
             for s in survivors:
                 writer.writerow([
@@ -731,6 +823,7 @@ class PiScoutPipeline:
                     f"{s.first_detected_ts:.2f}",
                     f"{s.last_detected_ts:.2f}",
                     s.using_defaults,
+                    f"{s.estimated_error_m:.2f}" if s.estimated_error_m else "",
                 ])
         os.replace(temp_csv, self.live_csv_path)
 
@@ -754,7 +847,7 @@ class PiScoutPipeline:
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 220, 0), 2)
 
         for track, geotag, survivor in confirmed_geotags:
-            u, v = int(track.smooth_u), int(track.smooth_v)
+            u, v = (int(c) for c in self._anchor_pixel(track.history[-1]))
             cv2.circle(frame, (u, v), 5, (0, 0, 255), -1)
             sid = f"Survivor #{survivor.survivor_id}" if survivor else f"Track #{track.track_id}"
             label = f"{sid} ({geotag.latitude:.6f}, {geotag.longitude:.6f})"

@@ -58,22 +58,26 @@ camera:
   # Resolution (1280x720 for lower Pi 5 CPU/memory/power load)
   width: 1280
   height: 720
+
+  # CSI sensor readout mode. Must be the mode used for calibration: it sets the crop / FOV.
+  sensor_width: 1920
+  sensor_height: 1080
   
   # Camera mount angle relative to horizontal drone frame
   #   0.0  = horizontal / forward-looking
   #  -30.0 = 30° tilted down below horizon (standard scout angle)
   #  -45.0 = 45° oblique
   #  -90.0 = nadir (pointing straight down)
-  mount_pitch_deg: -90.0
+  mount_pitch_deg: -60.0
   mount_roll_deg: 0.0
   mount_yaw_deg: 0.0
   
   # Lens Horizontal Field of View (HFOV) in degrees (used when calibration_file is null)
-  # Standard Raspberry Pi Camera v2 (IMX219) is 62.2°; wide-angle IMX219 lens is ~108.3° full-sensor, ~94.4° in cropped 1280x720 mode
-  hfov_deg: 94.4
+  # Measured by calibration: 62.7° in the 1920x1080 sensor mode
+  hfov_deg: 62.7
 
   # Optional YAML calibration file containing K (3x3 camera matrix) and D (distortion coeffs)
-  calibration_file: null
+  calibration_file: "camera_calibration_new.yaml"
 
   # IMX219 exposure / shutter speed settings (reduces motion blur on moving drone)
   # shutter_us: 0 = auto-exposure (recommended: uses exposure_mode "sport" so indoor/outdoor both expose properly)
@@ -86,6 +90,9 @@ camera:
 
   # Flip video vertically (true = camera is mounted upside down / vertically inverted)
   invert_vertical: true
+
+  # Extra camera-to-telemetry delay in seconds, measured by test 8 (0 until then)
+  time_offset_s: 0.0
 
 detection:
   # Inference backend: "auto" (prefers NCNN, falls back to ONNX), "ncnn", or "onnx"
@@ -139,7 +146,21 @@ geotagging:
   #   "bottom_center" = feet/legs (enforced default; eliminates height-parallax bias)
   #   "center"        = bbox center
   #   "auto"          = "center" when mount_pitch_deg <= -75 deg, else "bottom_center"
-  anchor_mode: "bottom_center"
+  anchor_mode: "auto"
+
+tracking:
+  # A detection joins a track if it is within ground_gate_m + max_target_speed_mps * gap seconds
+  ground_gate_m: 2.0
+  max_target_speed_mps: 3.0
+
+# Assumed one-sigma errors, used to estimate each tag's accuracy and to weight tags.
+# Replace with measured values after the field tests.
+uncertainty:
+  angle_sigma_deg: 1.5
+  heading_sigma_deg: 5.0
+  height_sigma_m: 1.0
+  gps_sigma_m: 1.5
+  timing_sigma_s: 0.1
 
 output:
   # Base output folder (each run creates a timestamped subfolder: output/YYYY-MM-DD_HH-MM-SS/)

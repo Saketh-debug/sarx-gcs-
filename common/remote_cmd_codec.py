@@ -264,7 +264,7 @@ SCOUT_FLAG_SPEC = [
     ("--imgsz", "int", False, "640", "Inference image size"),
     ("--threads", "int", False, "4", "CPU threads"),
     ("--alt", "float", False, "20.0", "Fallback altitude AGL (m)"),
-    ("--tilt", "float", False, "-30.0", "Camera mount pitch (deg)"),
+    ("--tilt", "float", False, "-60.0", "Camera mount pitch (deg)"),
     ("--hfov", "float", False, "62.2", "Camera horizontal FOV (deg)"),
     ("--width", "int", False, "1280", "Camera capture width (px)"),
     ("--height", "int", False, "720", "Camera capture height (px)"),

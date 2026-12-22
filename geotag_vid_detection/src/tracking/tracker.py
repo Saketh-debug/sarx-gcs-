@@ -7,6 +7,7 @@ and assign persistent track IDs.
 from typing import List, Dict, Optional, Tuple
 import numpy as np
 from ..core.types import Detection, BoundingBox
+from ..geometry.raycast import latlon_to_metric_offsets
 
 
 def compute_iou(box1: BoundingBox, box2: BoundingBox) -> float:
@@ -80,6 +81,8 @@ class MultiObjectTracker:
         max_missed_frames: int = 15,
         min_hits_to_confirm: int = 4,
         anchor_mode: str = "bottom_center",
+        ground_gate_m: float = 2.0,
+        max_target_speed_mps: float = 3.0,
     ):
         if anchor_mode not in ("bottom_center", "center"):
             raise ValueError("anchor_mode must be 'bottom_center' or 'center'")
@@ -87,6 +90,8 @@ class MultiObjectTracker:
         self.max_missed_frames = max_missed_frames
         self.min_hits_to_confirm = min_hits_to_confirm
         self.anchor_mode = anchor_mode
+        self.ground_gate_m = ground_gate_m
+        self.max_target_speed_mps = max_target_speed_mps
 
         self.next_track_id = 1
         self.active_tracks: Dict[int, TrackState] = {}
@@ -105,33 +110,34 @@ class MultiObjectTracker:
                 self.next_track_id += 1
             return []
 
-        # Build IoU cost matrix
         track_ids = list(self.active_tracks.keys())
-        cost_matrix = np.zeros((len(track_ids), len(detections)), dtype=np.float32)
-
-        for i, tid in enumerate(track_ids):
-            track_box = self.active_tracks[tid].current_bbox
-            for j, det in enumerate(detections):
-                cost_matrix[i, j] = compute_iou(track_box, det.bbox)
-
-        # Greedy bipartite matching
         matched_tracks = set()
         matched_dets = set()
 
-        if len(track_ids) > 0 and len(detections) > 0:
-            while True:
-                max_val = np.max(cost_matrix)
-                if max_val < self.iou_threshold:
-                    break
+        # Match on ground distance when both sides have a ground position (unaffected by
+        # box size or camera motion); otherwise fall back to pixel IoU.
+        ground_pairs, iou_pairs = [], []
+        for tid in track_ids:
+            last = self.active_tracks[tid].history[-1]
+            for j, det in enumerate(detections):
+                if last.ground_latlon and det.ground_latlon:
+                    dn, de = latlon_to_metric_offsets(*last.ground_latlon, *det.ground_latlon)
+                    dist = float(np.hypot(dn, de))
+                    dt = min(1.0, max(0.0, det.timestamp - last.timestamp))
+                    if dist <= self.ground_gate_m + self.max_target_speed_mps * dt:
+                        ground_pairs.append((dist, tid, j))
+                else:
+                    iou = compute_iou(last.bbox, det.bbox)
+                    if iou >= self.iou_threshold:
+                        iou_pairs.append((-iou, tid, j))
 
-                i, j = np.unravel_index(np.argmax(cost_matrix), cost_matrix.shape)
-                cost_matrix[i, :] = -1.0
-                cost_matrix[:, j] = -1.0
-
-                tid = track_ids[i]
-                self.active_tracks[tid].update(detections[j])
-                matched_tracks.add(tid)
-                matched_dets.add(j)
+        # Greedy bipartite matching, ground pairs first
+        for _, tid, j in sorted(ground_pairs) + sorted(iou_pairs):
+            if tid in matched_tracks or j in matched_dets:
+                continue
+            self.active_tracks[tid].update(detections[j])
+            matched_tracks.add(tid)
+            matched_dets.add(j)
 
         # Handle unmatched detections (new tracks)
         for j, det in enumerate(detections):
