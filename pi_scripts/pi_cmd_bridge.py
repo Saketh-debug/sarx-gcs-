@@ -784,8 +784,15 @@ class PiCommandBridge:
             source_component=rc.COMP_PI_BRIDGE,
             dialect=DIALECT,
         )
+        # Prune stale mavlink-router UDP source ports after restarts (works across pymavlink versions)
+        if getattr(self.master, "udp_server", False) and hasattr(self.master, "timeout"):
+            self.master.timeout = 10.0
         self._tx_lock = threading.Lock()
         self._running = True
+        self._start_mono = time.monotonic()
+        self._last_fc_hb_mono: Optional[float] = None
+        self._fc_hb_lost = False
+        self._fc_hb_never_warned = False
         self._log_queue: "queue.Queue[Tuple[int, str]]" = queue.Queue(maxsize=200)
         self._recent_cmds: Dict[Tuple[int, int], float] = {}
         self._seq_out = 0
@@ -1221,15 +1228,43 @@ class PiCommandBridge:
 
     def _heartbeat_and_status_loop(self) -> None:
         while self._running:
-            with self._tx_lock:
-                self.master.mav.heartbeat_send(
-                    mavutil.mavlink.MAV_TYPE_ONBOARD_CONTROLLER,
-                    mavutil.mavlink.MAV_AUTOPILOT_INVALID,
-                    0,
-                    0,
-                    0,
-                )
-            self.send_status()
+            try:
+                now_mono = time.monotonic()
+                last_hb = self._last_fc_hb_mono
+                has_clients = bool(getattr(self.master, "clients", True))
+                if last_hb is not None:
+                    age_s = now_mono - last_hb
+                    if age_s >= 5.0 and not self._fc_hb_lost:
+                        self._fc_hb_lost = True
+                        print(
+                            f"[bridge] WARNING: No Pixhawk HEARTBEAT for {age_s:.1f}s "
+                            "(check USB cable / mavlink-router)",
+                            flush=True,
+                        )
+                elif (now_mono - self._start_mono) >= 10.0 and not self._fc_hb_never_warned:
+                    self._fc_hb_never_warned = True
+                    extra = (
+                        f" — waiting for first packet from mavlink-router on {self.conn_str}"
+                        if not has_clients
+                        else ""
+                    )
+                    print(
+                        f"[bridge] WARNING: No Pixhawk HEARTBEAT received yet after "
+                        f"{now_mono - self._start_mono:.1f}s{extra}",
+                        flush=True,
+                    )
+
+                with self._tx_lock:
+                    self.master.mav.heartbeat_send(
+                        mavutil.mavlink.MAV_TYPE_ONBOARD_CONTROLLER,
+                        mavutil.mavlink.MAV_AUTOPILOT_INVALID,
+                        0,
+                        0,
+                        0,
+                    )
+                self.send_status()
+            except Exception as exc:
+                print(f"[bridge] Heartbeat/status send error: {exc}", flush=True)
             time.sleep(1.0)
 
     def _log_sender_loop(self) -> None:
@@ -1238,8 +1273,11 @@ class PiCommandBridge:
                 target_id, line = self._log_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
-            payload = rc.make_log(target_id, line, seq=self._next_seq())
-            self.send_tunnel(payload)
+            try:
+                payload = rc.make_log(target_id, line, seq=self._next_seq())
+                self.send_tunnel(payload)
+            except Exception as exc:
+                print(f"[bridge] Log send error: {exc}", flush=True)
             # Rate limit to ~12 log lines/sec so we don't saturate ESP-NOW
             time.sleep(0.08)
 
@@ -1289,32 +1327,35 @@ class PiCommandBridge:
     def _survivor_relay_loop(self) -> None:
         """Reliably stream confirmed survivors to Ground Station until ACKed."""
         while self._running:
-            if self.scout.is_running():
-                self._poll_local_survivors()
+            try:
+                if self.scout.is_running():
+                    self._poll_local_survivors()
 
-            now = time.monotonic()
-            to_send: list[Dict[str, Any]] = []
-            with self._survivor_lock:
-                for sid in sorted(self._survivors_by_id):
-                    if sid in self._acked_survivors:
-                        continue
-                    last_tx = self._last_survivor_tx.get(sid, 0.0)
-                    if now - last_tx >= 1.0:
-                        to_send.append(dict(self._survivors_by_id[sid]))
-                        self._last_survivor_tx[sid] = now
-                    if len(to_send) >= 4:
-                        break
+                now = time.monotonic()
+                to_send: list[Dict[str, Any]] = []
+                with self._survivor_lock:
+                    for sid in sorted(self._survivors_by_id):
+                        if sid in self._acked_survivors:
+                            continue
+                        last_tx = self._last_survivor_tx.get(sid, 0.0)
+                        if now - last_tx >= 1.0:
+                            to_send.append(dict(self._survivors_by_id[sid]))
+                            self._last_survivor_tx[sid] = now
+                        if len(to_send) >= 4:
+                            break
 
-            for item in to_send:
-                payload = rc.make_survivor(
-                    survivor_id=item["id"],
-                    lat=item["lat"],
-                    lon=item["lon"],
-                    conf=item.get("conf", 0.0),
-                    seq=self._next_seq(),
-                )
-                self.send_tunnel(payload)
-                time.sleep(0.06)
+                for item in to_send:
+                    payload = rc.make_survivor(
+                        survivor_id=item["id"],
+                        lat=item["lat"],
+                        lon=item["lon"],
+                        conf=item.get("conf", 0.0),
+                        seq=self._next_seq(),
+                    )
+                    self.send_tunnel(payload)
+                    time.sleep(0.06)
+            except Exception as exc:
+                print(f"[bridge] Survivor relay error: {exc}", flush=True)
 
             time.sleep(0.4)
 
@@ -1325,18 +1366,23 @@ class PiCommandBridge:
         prev_sigterm = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGTERM, _handle_sigterm)
 
-        print(f"[bridge] Listening on {self.conn_str} (base_dir={self.base_dir}, sysid={self.sysid})")
+        print(f"[bridge] Listening on {self.conn_str} (base_dir={self.base_dir}, sysid={self.sysid})", flush=True)
         threading.Thread(target=self._heartbeat_and_status_loop, daemon=True).start()
         threading.Thread(target=self._log_sender_loop, daemon=True).start()
         threading.Thread(target=self._survivor_relay_loop, daemon=True).start()
 
         try:
             while self._running:
-                msg = self.master.recv_match(blocking=True, timeout=0.5)
+                try:
+                    msg = self.master.recv_match(blocking=True, timeout=0.5)
+                except Exception as exc:
+                    print(f"[bridge] MAVLink recv error: {exc}", flush=True)
+                    time.sleep(0.2)
+                    continue
                 if msg is None:
                     continue
                 mtype = msg.get_type()
-                if mtype == "HEARTBEAT" and self._fixed_sysid is None:
+                if mtype == "HEARTBEAT":
                     if (
                         msg.get_srcComponent() == rc.COMP_AUTOPILOT
                         and getattr(msg, "type", None)
@@ -1346,11 +1392,19 @@ class PiCommandBridge:
                         )
                     ):
                         det_sys = int(msg.get_srcSystem() or 1)
-                        if det_sys != self.sysid:
+                        was_lost = self._fc_hb_lost
+                        self._last_fc_hb_mono = time.monotonic()
+                        self._fc_hb_lost = False
+                        if was_lost:
+                            print(
+                                f"[bridge] Pixhawk HEARTBEAT reacquired (sysid={det_sys})",
+                                flush=True,
+                            )
+                        if self._fixed_sysid is None and det_sys != self.sysid:
                             self.sysid = det_sys
                             self.master.mav.srcSystem = det_sys
                             self.master.source_system = det_sys
-                            print(f"[bridge] Auto-detected Pixhawk SysID={self.sysid}")
+                            print(f"[bridge] Auto-detected Pixhawk SysID={self.sysid}", flush=True)
                 elif mtype == "TUNNEL" and msg.payload_type == rc.TUNNEL_PAYLOAD_TYPE:
                     tsys = int(getattr(msg, "target_system", 0))
                     tcomp = int(getattr(msg, "target_component", 0))
