@@ -31,6 +31,7 @@ from payload_delivery import (  # noqa: E402
     project_nadir_pixel_norm,
     resolve_cruise_circle_m,
     select_best_detection_for_nadir,
+    select_target_detection_earth_frame,
 )
 from saketh_servo import MavClient, Telemetry, get_effective_agl_m, haversine_m  # noqa: E402
 from src.core.types import Telemetry as GeoTelemetry  # noqa: E402
@@ -364,6 +365,132 @@ class TestPayloadCentering(unittest.TestCase):
         agl3, src3 = get_effective_agl_m(tlm, fallback_alt_m=6.0, use_rangefinder=False, now_mono=100.1)
         self.assertEqual(src3, "EKF")
         self.assertAlmostEqual(agl3, 8.0, places=4)
+
+    def test_earth_frame_selects_closest_to_scout_pin_with_three_people(self):
+        # Drone hovers 2.5 m East of Scout pin. Person B is right under nadir (2.5 m E),
+        # Person A is 0.6 m North of Scout pin, Person C is 6.0 m West (outside leash).
+        scout_lat, scout_lon = self.drone_lat, self.drone_lon
+        drone_lat, drone_lon = metric_offsets_to_latlon(scout_lat, scout_lon, 0.0, 2.5)
+        p_a = metric_offsets_to_latlon(scout_lat, scout_lon, 0.6, 0.0)
+        p_b = metric_offsets_to_latlon(scout_lat, scout_lon, 0.0, 2.5)
+        p_c = metric_offsets_to_latlon(scout_lat, scout_lon, 0.0, -6.0)
+
+        tlm = GeoTelemetry(0.0, drone_lat, drone_lon, self.alt_m, 0.0, 0.0, 0.0)
+        dets = []
+        for lat, lon in (p_a, p_b, p_c):
+            uv = self.engine.ground_point_to_pixel(lat, lon, tlm)
+            if uv is None:
+                continue
+            un, vn = uv[0] / self.cam.width, uv[1] / self.cam.height
+            dets.append({"xmin": un - 0.01, "xmax": un + 0.01, "ymin": vn - 0.01, "ymax": vn + 0.01, "conf": 0.8})
+
+        est_empty = RobustTargetEstimator()
+        picked, reason = select_target_detection_earth_frame(
+            dets, scout_lat, scout_lon, est_empty, [], 0.5,
+            drone_lat, drone_lon, self.alt_m, 0.0, 0.0, 0.0, self.engine,
+            match_radius_m=4.0, track_gate_m=2.5, leash_m=5.0, dropped_excl_m=1.5,
+        )
+        self.assertIsNotNone(picked)
+        self.assertEqual(reason, "scout_match")
+        self.assertLess(haversine_m(p_a[0], p_a[1], picked["lat"], picked["lon"]), 0.15)
+
+    def test_earth_frame_track_lock_dropout_and_reacquire(self):
+        scout_lat, scout_lon = self.drone_lat, self.drone_lon
+        p_a = metric_offsets_to_latlon(scout_lat, scout_lon, 0.5, 0.0)
+        p_b = metric_offsets_to_latlon(scout_lat, scout_lon, 0.5, 3.0)
+        tlm = GeoTelemetry(0.0, scout_lat, scout_lon, self.alt_m, 0.0, 0.0, 0.0)
+
+        def _det(pt):
+            un, vn = self.engine.ground_point_to_pixel(pt[0], pt[1], tlm)
+            un /= self.cam.width
+            vn /= self.cam.height
+            return {"xmin": un - 0.01, "xmax": un + 0.01, "ymin": vn - 0.01, "ymax": vn + 0.01, "conf": 0.8}
+
+        est_locked = RobustTargetEstimator()
+        est_locked.update(p_a[0], p_a[1])
+
+        # Both visible -> stays locked on Person A
+        picked, reason = select_target_detection_earth_frame(
+            [_det(p_b), _det(p_a)], scout_lat, scout_lon, est_locked, [], 0.5,
+            scout_lat, scout_lon, self.alt_m, 0.0, 0.0, 0.0, self.engine,
+            match_radius_m=4.0, track_gate_m=2.5, leash_m=5.0, allow_reacquire=False,
+        )
+        self.assertIsNotNone(picked)
+        self.assertEqual(reason, "track_lock")
+        self.assertLess(haversine_m(p_a[0], p_a[1], picked["lat"], picked["lon"]), 0.15)
+
+        # Person A flickers out while Person B is 3.0 m away -> holds during short dropout
+        picked_hold, reason_hold = select_target_detection_earth_frame(
+            [_det(p_b)], scout_lat, scout_lon, est_locked, [], 0.5,
+            scout_lat, scout_lon, self.alt_m, 0.0, 0.0, 0.0, self.engine,
+            match_radius_m=4.0, track_gate_m=2.5, leash_m=5.0, allow_reacquire=False,
+        )
+        self.assertIsNone(picked_hold)
+        self.assertIn("track_gate", reason_hold)
+
+        # After reacquire window expires -> widens up to leash_m so drone never deadlocks
+        picked_rec, reason_rec = select_target_detection_earth_frame(
+            [_det(p_b)], scout_lat, scout_lon, est_locked, [], 0.5,
+            scout_lat, scout_lon, self.alt_m, 0.0, 0.0, 0.0, self.engine,
+            match_radius_m=4.0, track_gate_m=2.5, leash_m=5.0, allow_reacquire=True,
+        )
+        self.assertIsNotNone(picked_rec)
+        self.assertEqual(reason_rec, "reacquire")
+        self.assertLess(haversine_m(p_b[0], p_b[1], picked_rec["lat"], picked_rec["lon"]), 0.15)
+
+    def test_earth_frame_excludes_already_dropped_survivor(self):
+        pin1 = (self.drone_lat, self.drone_lon)
+        pin2 = metric_offsets_to_latlon(self.drone_lat, self.drone_lon, 0.0, 2.2)
+        p1 = metric_offsets_to_latlon(pin1[0], pin1[1], 0.2, 0.0)
+        p2 = metric_offsets_to_latlon(pin2[0], pin2[1], 0.6, 0.0)
+        tlm = GeoTelemetry(0.0, pin2[0], pin2[1], self.alt_m, 0.0, 0.0, 0.0)
+
+        def _det(pt):
+            un, vn = self.engine.ground_point_to_pixel(pt[0], pt[1], tlm)
+            un /= self.cam.width
+            vn /= self.cam.height
+            return {"xmin": un - 0.01, "xmax": un + 0.01, "ymin": vn - 0.01, "ymax": vn + 0.01, "conf": 0.8}
+
+        # Person 1 already dropped; targeting pin2 should skip p1 and pick p2
+        picked, _ = select_target_detection_earth_frame(
+            [_det(p1), _det(p2)], pin2[0], pin2[1], RobustTargetEstimator(), [p1], 0.5,
+            pin2[0], pin2[1], self.alt_m, 0.0, 0.0, 0.0, self.engine,
+            match_radius_m=4.0, track_gate_m=2.5, leash_m=5.0, dropped_excl_m=1.5,
+        )
+        self.assertIsNotNone(picked)
+        self.assertLess(haversine_m(p2[0], p2[1], picked["lat"], picked["lon"]), 0.15)
+
+        # Intentional re-drop at the exact same pin1 should still be allowed
+        picked_same, _ = select_target_detection_earth_frame(
+            [_det(p1)], pin1[0], pin1[1], RobustTargetEstimator(), [p1], 0.5,
+            pin2[0], pin2[1], self.alt_m, 0.0, 0.0, 0.0, self.engine,
+            match_radius_m=4.0, track_gate_m=2.5, leash_m=5.0, dropped_excl_m=1.5,
+        )
+        self.assertIsNotNone(picked_same)
+        self.assertLess(haversine_m(p1[0], p1[1], picked_same["lat"], picked_same["lon"]), 0.15)
+
+    def test_overlay_highlights_controller_selected_target_and_respects_none(self):
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        det_nadir = {"xmin": 0.48, "xmax": 0.52, "ymin": 0.48, "ymax": 0.52, "conf": 0.9}
+        det_scout = {"xmin": 0.28, "xmax": 0.32, "ymin": 0.48, "ymax": 0.52, "conf": 0.7}
+        ov = {
+            "nadir_x": 0.5, "nadir_y": 0.5, "circle_r_norm": 0.08, "phase": "CENTER",
+            "target_x": 0.30, "target_y": 0.50, "scout_x": 0.29, "scout_y": 0.50,
+        }
+        info, _ = draw_delivery_overlay(
+            frame, [det_nadir, det_scout], head_y_ratio=0.5, center_tol=0.12,
+            fps=6.0, inf_ms=42.0, recording=False, overlay=ov,
+        )
+        self.assertIsNotNone(info)
+        self.assertAlmostEqual(info["anchor_x"], 0.30, places=3)
+
+        # Explicit target_x=None means controller matched nobody (all bystanders ignored)
+        ov_none = {"nadir_x": 0.5, "nadir_y": 0.5, "circle_r_norm": 0.08, "phase": "CENTER", "target_x": None, "target_y": None}
+        info_none, _ = draw_delivery_overlay(
+            frame, [det_nadir, det_scout], head_y_ratio=0.5, center_tol=0.12,
+            fps=6.0, inf_ms=42.0, recording=False, overlay=ov_none,
+        )
+        self.assertIsNone(info_none)
 
     def test_calibrated_forward_projection_roundtrip(self):
         K = np.array([[600.0, 0.0, 640.0], [0.0, 600.0, 360.0], [0.0, 0.0, 1.0]], dtype=np.float64)
