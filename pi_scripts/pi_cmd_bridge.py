@@ -599,6 +599,233 @@ class ManagedProcess:
             self._on_exit_cb()
 
 
+class ShellRunner:
+    """Runs one-shot shell commands safely with timeout, line cap, and cancel."""
+
+    _CHAIN_TOKENS = ("&&", "||", ";", "|", ">", "<", "`", "$(")
+
+    def __init__(
+        self,
+        cwd: str,
+        log_queue: "queue.Queue[Tuple[int, str]]",
+        timeout_s: float = 30.0,
+        max_lines: int = 100,
+    ) -> None:
+        self.cwd = os.path.abspath(cwd)
+        self._log_queue = log_queue
+        self.timeout_s = timeout_s
+        self.max_lines = max_lines
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._stop_reason: Optional[str] = None
+        self._run_id = 0
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
+
+    def _enqueue(self, text: str) -> None:
+        line = text.rstrip("\r\n")
+        if not line:
+            return
+        if self._log_queue.full():
+            try:
+                self._log_queue.get_nowait()
+            except queue.Empty:
+                pass
+        try:
+            self._log_queue.put_nowait((rc.TARGET_SHELL, line))
+        except queue.Full:
+            pass
+
+    def _try_builtin_cd(self, cmd_text: str) -> Optional[Tuple[bool, str]]:
+        if any(tok in cmd_text for tok in self._CHAIN_TOKENS):
+            return None
+        try:
+            parts = shlex.split(cmd_text)
+        except ValueError:
+            return None
+        if not parts or parts[0] != "cd":
+            return None
+        if len(parts) > 2:
+            return False, "cd: too many arguments"
+        target = os.path.expanduser(parts[1] if len(parts) == 2 else "~")
+        if not os.path.isabs(target):
+            target = os.path.join(self.cwd, target)
+        resolved = os.path.abspath(target)
+        if not os.path.isdir(resolved):
+            self._enqueue(f"cd: no such directory: {resolved}")
+            return False, f"No such directory: {resolved}"
+        with self._lock:
+            self.cwd = resolved
+        self._enqueue(f"[cwd] {resolved}")
+        return True, f"Changed directory to {resolved}"
+
+    @staticmethod
+    def _signal_proc_group(proc: subprocess.Popen, sig: int) -> None:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, sig)
+                return
+            except (ProcessLookupError, PermissionError):
+                pass
+        else:
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                )
+                return
+            except Exception:
+                pass
+        try:
+            if sig in (signal.SIGINT, signal.SIGTERM):
+                proc.terminate()
+            else:
+                proc.kill()
+        except Exception:
+            pass
+
+    def _terminate_proc(self, proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        self._signal_proc_group(proc, signal.SIGINT)
+        try:
+            proc.wait(timeout=1.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        self._signal_proc_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=1.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        self._signal_proc_group(proc, signal.SIGKILL)
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def start(self, cmd_text: str) -> Tuple[bool, str]:
+        cmd_text = cmd_text.strip()
+        if not cmd_text:
+            return False, "Empty shell command"
+
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return False, "Shell command already running (cancel first)"
+
+        cd_res = self._try_builtin_cd(cmd_text)
+        if cd_res is not None:
+            return cd_res
+
+        with self._lock:
+            cwd = self.cwd
+            self._run_id += 1
+            run_id = self._run_id
+            self._stop_reason = None
+            popen_kwargs: Dict[str, Any] = {
+                "shell": True,
+                "cwd": cwd if os.path.isdir(cwd) else None,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "bufsize": 1,
+            }
+            if os.name == "posix":
+                popen_kwargs["start_new_session"] = True
+            try:
+                proc = subprocess.Popen(cmd_text, **popen_kwargs)
+            except Exception as exc:
+                self._enqueue(f"[shell error] {exc}")
+                return False, f"Failed to run shell cmd: {exc}"
+            self._proc = proc
+
+        threading.Thread(
+            target=self._reader_loop, args=(proc, run_id), daemon=True
+        ).start()
+        threading.Thread(
+            target=self._watchdog_loop, args=(proc, run_id), daemon=True
+        ).start()
+        return True, f"Running shell cmd (pid={proc.pid})"
+
+    def _watchdog_loop(self, proc: subprocess.Popen, run_id: int) -> None:
+        try:
+            proc.wait(timeout=self.timeout_s)
+        except subprocess.TimeoutExpired:
+            with self._lock:
+                if self._run_id != run_id or self._proc is not proc or proc.poll() is not None:
+                    return
+                if self._stop_reason is None:
+                    self._stop_reason = f"timeout ({self.timeout_s:.0f}s)"
+            self._enqueue(f"[shell timed out after {self.timeout_s:.0f}s; stopping]")
+            self._terminate_proc(proc)
+
+    def _reader_loop(self, proc: subprocess.Popen, run_id: int) -> None:
+        lines_sent = 0
+        capped = False
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if not raw_line.strip():
+                    continue
+                if lines_sent >= self.max_lines:
+                    capped = True
+                    with self._lock:
+                        if self._run_id == run_id and self._stop_reason is None:
+                            self._stop_reason = f"output cap ({self.max_lines} lines)"
+                    self._enqueue(f"[shell output capped at {self.max_lines} lines; stopping]")
+                    self._terminate_proc(proc)
+                    break
+                self._enqueue(raw_line)
+                lines_sent += 1
+        except Exception as exc:
+            self._enqueue(f"[shell reader error] {exc}")
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if not capped and proc.poll() is None:
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    self._terminate_proc(proc)
+            code = proc.poll()
+            with self._lock:
+                reason = self._stop_reason if self._run_id == run_id else None
+                if self._proc is proc:
+                    self._proc = None
+                    self._stop_reason = None
+            if reason:
+                self._enqueue(f"[shell stopped: {reason}, exit {code}]")
+            else:
+                self._enqueue(f"[shell exited with code {code}]")
+
+    def cancel(self) -> Tuple[bool, str]:
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None:
+                return False, "No shell command running"
+            if self._stop_reason is None:
+                self._stop_reason = "cancelled"
+        threading.Thread(target=self._terminate_proc, args=(proc,), daemon=True).start()
+        return True, "Cancelling shell command..."
+
+    def stop(self) -> None:
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None:
+                return
+            if self._stop_reason is None:
+                self._stop_reason = "bridge shutdown"
+        self._terminate_proc(proc)
+
+
 def _reassemble_zlib_chunks(chunks: Dict[int, bytes], total: int, expected_crc: int) -> Tuple[Optional[bytes], str]:
     """Decompress and CRC-verify a completed chunked upload."""
     compressed = b"".join(chunks[i] for i in range(total))
@@ -794,6 +1021,8 @@ class PiCommandBridge:
         self._fc_hb_lost = False
         self._fc_hb_never_warned = False
         self._log_queue: "queue.Queue[Tuple[int, str]]" = queue.Queue(maxsize=200)
+        self._shell_log_queue: "queue.Queue[Tuple[int, str]]" = queue.Queue(maxsize=100)
+        self.shell = ShellRunner(cwd=self.base_dir, log_queue=self._shell_log_queue)
         self._recent_cmds: Dict[Tuple[int, int], float] = {}
         self._seq_out = 0
         self._survivor_lock = threading.Lock()
@@ -1111,6 +1340,17 @@ class PiCommandBridge:
                         self._last_survivor_tx.pop(sid, None)
                 total = len(self._survivors_by_id)
             ok, note = True, f"Syncing survivors > {since_id} (total={total})"
+        elif cmd_id == rc.CMD_SHELL_EXEC:
+            cmd_text = arg
+            if flags & rc.FLAG_USE_STAGED_ARGS:
+                staged = self.args_rx.pop_staged(cmd_id)
+                cmd_text = str(staged.get("cmd", "")).strip() if isinstance(staged, dict) else ""
+            if not cmd_text:
+                ok, note = False, "Empty shell command"
+            else:
+                ok, note = self.shell.start(cmd_text)
+        elif cmd_id == rc.CMD_SHELL_CANCEL:
+            ok, note = self.shell.cancel()
         else:
             ok, note = False, f"Unknown cmd {cmd_id}"
 
@@ -1269,10 +1509,18 @@ class PiCommandBridge:
 
     def _log_sender_loop(self) -> None:
         while self._running:
+            item: Optional[Tuple[int, str]] = None
+            # Always prioritize Vision/Mission logs over Shell output so ESP-NOW
+            # bandwidth is never stolen from flight/vision telemetry.
             try:
-                target_id, line = self._log_queue.get(timeout=0.2)
+                item = self._log_queue.get_nowait()
             except queue.Empty:
-                continue
+                try:
+                    item = self._shell_log_queue.get_nowait()
+                except queue.Empty:
+                    time.sleep(0.05)
+                    continue
+            target_id, line = item
             try:
                 payload = rc.make_log(target_id, line, seq=self._next_seq())
                 self.send_tunnel(payload)
@@ -1418,6 +1666,7 @@ class PiCommandBridge:
         finally:
             self._running = False
             signal.signal(signal.SIGTERM, prev_sigterm)
+            self.shell.stop()
             if self.mission.is_running():
                 self.mission.stop()
             self._cleanup_stale_mission(14552)
