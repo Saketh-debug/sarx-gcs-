@@ -1060,7 +1060,16 @@ class GroundLauncherApp:
         ttk.Label(mission_opts, text="KML:").pack(side="left")
         self.kml_var = tk.StringVar(value=str(self._mission_flags.get("--kml", "")))
         self.kml_var.trace_add("write", lambda *_: self._on_quick_mission_change())
-        ttk.Entry(mission_opts, textvariable=self.kml_var, width=20).pack(side="left", padx=(3, 4))
+        self._uploaded_kml_files: set[str] = set()
+        self.kml_combo = ttk.Combobox(
+            mission_opts,
+            textvariable=self.kml_var,
+            width=24,
+            postcommand=self._refresh_kml_files,
+        )
+        self.kml_combo.pack(side="left", padx=(3, 4))
+        self.kml_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_quick_mission_change())
+        self._refresh_kml_files()
 
         self.upload_kml_btn = ttk.Button(
             mission_opts, text="Upload KML...", command=self._browse_and_upload_kml
@@ -1407,6 +1416,40 @@ class GroundLauncherApp:
             text=f"Cmd: {script_name} " + " ".join(mission_args)
         )
 
+    def _discover_kml_files(self) -> list[str]:
+        """Collect unique .kml basenames from repo root, pi_scripts/, and uploaded files."""
+        repo_root = os.path.abspath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        )
+        search_dirs = (
+            os.path.join(repo_root, "pi_scripts"),
+            repo_root,
+        )
+        found: Dict[str, str] = {}
+        for directory in search_dirs:
+            if not os.path.isdir(directory):
+                continue
+            try:
+                entries = os.listdir(directory)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.lower().endswith(".kml") and os.path.isfile(os.path.join(directory, entry)):
+                    found.setdefault(entry.lower(), entry)
+        for name in self._uploaded_kml_files:
+            clean = os.path.basename(name.strip())
+            if clean.lower().endswith(".kml"):
+                found.setdefault(clean.lower(), clean)
+        current = self.kml_var.get().strip() if hasattr(self, "kml_var") else ""
+        if current and current.lower().endswith(".kml"):
+            found.setdefault(current.lower(), current)
+        return sorted(found.values(), key=str.lower)
+
+    def _refresh_kml_files(self) -> None:
+        if not hasattr(self, "kml_combo"):
+            return
+        self.kml_combo["values"] = self._discover_kml_files()
+
     def _browse_and_upload_kml(self) -> None:
         if not self.bridge:
             return
@@ -1653,7 +1696,9 @@ class GroundLauncherApp:
             elif kind == "kml_done":
                 self.upload_kml_btn.configure(state="normal" if self.bridge else "disabled")
                 if ev["ok"]:
+                    self._uploaded_kml_files.add(ev["filename"])
                     self.kml_var.set(ev["filename"])
+                    self._refresh_kml_files()
                     self._set_note(f"[KML OK] {ev['note']}")
                 else:
                     self._set_note(f"[KML ERR] {ev['note']}")
