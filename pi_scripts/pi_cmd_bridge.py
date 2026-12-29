@@ -221,6 +221,7 @@ class ManagedProcess:
         use_tmux: bool = False,
         tmux_session: str = "",
         pre_stop_fn: Optional[Callable[[], None]] = None,
+        log_dir: Optional[str] = None,
     ) -> None:
         self.name = name
         self.target_id = target_id
@@ -231,6 +232,7 @@ class ManagedProcess:
         self.use_tmux = use_tmux
         self.tmux_session = tmux_session or name
         self._pre_stop_fn = pre_stop_fn
+        self.log_dir = log_dir
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
         self._active_cmd: list[str] = list(cmd)
@@ -313,6 +315,16 @@ class ManagedProcess:
 
         return overrides
 
+    def _make_log_path(self) -> Optional[str]:
+        if not self.log_dir:
+            return None
+        try:
+            os.makedirs(self.log_dir, exist_ok=True)
+            stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+            return os.path.join(self.log_dir, f"{stamp}_{self.name}.log")
+        except Exception:
+            return None
+
     def start(self, cmd_override: Optional[list[str]] = None) -> Tuple[bool, str]:
         run_cmd = cmd_override if cmd_override is not None else self.cmd
         with self._lock:
@@ -328,13 +340,16 @@ class ManagedProcess:
 
             self._active_cmd = list(run_cmd)
             gui_env = self._gui_env_overrides(run_cmd, os.environ)
+            log_path = self._make_log_path()
             if self.use_tmux:
-                log_path = os.path.join("/tmp", f"sarx_{self.tmux_session}.log")
+                if not log_path:
+                    log_path = os.path.join("/tmp", f"sarx_{self.tmux_session}.log")
                 try:
                     with open(log_path, "w", encoding="utf-8"):
                         pass
                 except Exception:
                     pass
+                self._enqueue_log(f"[bridge] Saving terminal log to: {log_path}")
                 env_prefix = " ".join(
                     f"{k}={shlex.quote(v)}"
                     for k, v in [("PYTHONUNBUFFERED", "1"), *gui_env.items()]
@@ -388,8 +403,10 @@ class ManagedProcess:
                 return False, f"Failed to start {self.name}: {exc}"
 
             proc = self._proc
+            if log_path:
+                self._enqueue_log(f"[bridge] Saving terminal log to: {log_path}")
             threading.Thread(
-                target=self._reader_loop, args=(proc,), daemon=True
+                target=self._reader_loop, args=(proc, log_path), daemon=True
             ).start()
             return True, f"Started {self.name} (pid={proc.pid})"
 
@@ -584,18 +601,43 @@ class ManagedProcess:
             time.sleep(0.1)
         self._on_exit_cb()
 
-    def _reader_loop(self, proc: subprocess.Popen) -> None:
+    def _reader_loop(self, proc: subprocess.Popen, log_path: Optional[str] = None) -> None:
         assert proc.stdout is not None
+        log_file = None
+        if log_path:
+            try:
+                log_file = open(log_path, "w", encoding="utf-8", errors="replace", buffering=1)
+            except Exception as exc:
+                self._enqueue_log(f"[bridge] Failed to open log file {log_path}: {exc}")
         try:
             for line in proc.stdout:
+                if log_file is not None:
+                    try:
+                        log_file.write(line)
+                    except Exception:
+                        pass
                 self._enqueue_log(line)
         except Exception as exc:
-            self._enqueue_log(f"[reader error] {exc}")
+            err_line = f"[reader error] {exc}"
+            if log_file is not None:
+                try:
+                    log_file.write(err_line + "\n")
+                except Exception:
+                    pass
+            self._enqueue_log(err_line)
         finally:
             code = proc.wait()
             with self._lock:
                 self.last_exit_code = code
-            self._enqueue_log(f"[{self.name} exited with code {code}]")
+            exit_line = f"[{self.name} exited with code {code}]"
+            if log_file is not None:
+                try:
+                    log_file.write(exit_line + "\n")
+                    log_file.flush()
+                    log_file.close()
+                except Exception:
+                    pass
+            self._enqueue_log(exit_line)
             self._on_exit_cb()
 
 
@@ -800,6 +842,7 @@ class PiCommandBridge:
         self._survivors_by_id: Dict[int, Dict[str, Any]] = {}
         self._acked_survivors: set[int] = set()
         self._last_survivor_tx: Dict[int, float] = {}
+        self._survivor_last_change: Dict[int, float] = {}
 
         venv_py = os.path.join(self.base_dir, ".venv", "bin", "python")
         venv_py3 = os.path.join(self.base_dir, ".venv", "bin", "python3")
@@ -845,6 +888,7 @@ class PiCommandBridge:
             use_tmux=self.use_tmux,
             tmux_session="video",
             pre_stop_fn=self._stop_scout_via_udp,
+            log_dir=os.path.join(self.base_dir, "geotag_vid_detection", "output", "flightlogs"),
         )
         self.mission = ManagedProcess(
             name="saketh",
@@ -867,6 +911,7 @@ class PiCommandBridge:
             on_exit_cb=self.send_status,
             use_tmux=self.use_tmux,
             tmux_session="flight",
+            log_dir=os.path.join(self.base_dir, "geotag_vid_detection", "output", "flightlogs"),
         )
 
     def _stop_scout_via_udp(self) -> None:
@@ -1049,6 +1094,7 @@ class PiCommandBridge:
                     self._survivors_by_id.clear()
                     self._acked_survivors.clear()
                     self._last_survivor_tx.clear()
+                    self._survivor_last_change.clear()
                 print(f"[bridge] Scout cmd: {' '.join(cmd)}")
                 ok, note = self.scout.start(cmd_override=cmd)
         elif cmd_id == rc.CMD_STOP_SCOUT:
@@ -1306,6 +1352,7 @@ class PiCommandBridge:
         raw_all = reply.get("all_survivors")
         if not isinstance(raw_all, list):
             return
+        now = time.monotonic()
         with self._survivor_lock:
             for item in raw_all:
                 if not isinstance(item, dict):
@@ -1317,6 +1364,12 @@ class PiCommandBridge:
                     conf = float(item.get("conf", 0.0))
                 except (KeyError, TypeError, ValueError):
                     continue
+                # Once this human has been sent & ACKed, ignore any later re-geotags
+                if sid in self._acked_survivors:
+                    continue
+                prev = self._survivors_by_id.get(sid)
+                if prev is None or prev["lat"] != lat or prev["lon"] != lon:
+                    self._survivor_last_change[sid] = now
                 self._survivors_by_id[sid] = {
                     "id": sid,
                     "lat": lat,
@@ -1325,10 +1378,12 @@ class PiCommandBridge:
                 }
 
     def _survivor_relay_loop(self) -> None:
-        """Reliably stream confirmed survivors to Ground Station until ACKed."""
+        """Send each human's final settled coordinate to GCS once, then ignore later updates."""
+        settle_delay_s = 2.5
         while self._running:
             try:
-                if self.scout.is_running():
+                scout_running = self.scout.is_running()
+                if scout_running:
                     self._poll_local_survivors()
 
                 now = time.monotonic()
@@ -1336,6 +1391,9 @@ class PiCommandBridge:
                 with self._survivor_lock:
                     for sid in sorted(self._survivors_by_id):
                         if sid in self._acked_survivors:
+                            continue
+                        last_change = self._survivor_last_change.get(sid, now)
+                        if scout_running and (now - last_change) < settle_delay_s:
                             continue
                         last_tx = self._last_survivor_tx.get(sid, 0.0)
                         if now - last_tx >= 1.0:
