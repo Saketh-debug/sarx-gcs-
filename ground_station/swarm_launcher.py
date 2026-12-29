@@ -1603,6 +1603,8 @@ class SwarmLauncherApp:
                 self._set_note(f"[Scout] Received Survivor #{d['id']} ({d['lat']:.6f}, {d['lon']:.6f})")
             elif kind == "log":
                 d = ev["data"]
+                if d["target"] == rc.TARGET_SHELL:
+                    continue
                 line = f"[Sys{sysid}] {d['line']}"
                 if sysid == sc_sys:
                     w = self.sc_vis_log if d["target"] == rc.TARGET_SCOUT else self.sc_mis_log

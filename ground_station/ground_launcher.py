@@ -536,6 +536,66 @@ class SerialMavlinkBridge:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def send_shell_exec(self, cmd_text: str) -> None:
+        """Send a one-shot shell command to the Pi over MAVLink 2 TUNNEL."""
+
+        def _worker() -> None:
+            cleaned = cmd_text.strip()
+            if not cleaned:
+                return
+            label = rc.CMD_NAMES[rc.CMD_SHELL_EXEC]
+            raw_bytes = cleaned.encode("utf-8")
+            if len(raw_bytes) <= rc.MAX_BODY_SIZE - 1:
+                seq = self._next_seq()
+                ok, note = self._send_tunnel_and_wait(
+                    rc.make_cmd_ex(rc.CMD_SHELL_EXEC, seq, flags=0, arg_text=cleaned),
+                    seq,
+                    label,
+                )
+                if not ok:
+                    self._on_event({"kind": "error", "text": note})
+                return
+
+            # Reuse compressed multi-frame args transfer for commands > 123 bytes
+            json_bytes = json.dumps({"cmd": cleaned}, separators=(",", ":")).encode("utf-8")
+            crc = zlib.crc32(json_bytes) & 0xFFFFFFFF
+            compressed = zlib.compress(json_bytes, level=9)
+            chunks = [
+                compressed[i : i + rc.MAX_BODY_SIZE]
+                for i in range(0, len(compressed), rc.MAX_BODY_SIZE)
+            ]
+            meta_seq = self._next_seq()
+            ok, note = self._send_tunnel_and_wait(
+                rc.make_args_meta(rc.CMD_SHELL_EXEC, len(chunks), crc, seq=meta_seq),
+                meta_seq,
+                f"{label} META",
+            )
+            if not ok:
+                self._on_event({"kind": "error", "text": note})
+                return
+
+            for idx, chunk in enumerate(chunks):
+                c_seq = self._next_seq()
+                ok, note = self._send_tunnel_and_wait(
+                    rc.make_args_chunk(idx, chunk, seq=c_seq),
+                    c_seq,
+                    f"{label} {idx + 1}/{len(chunks)}",
+                )
+                if not ok:
+                    self._on_event({"kind": "error", "text": note})
+                    return
+
+            seq = self._next_seq()
+            ok, note = self._send_tunnel_and_wait(
+                rc.make_cmd_ex(rc.CMD_SHELL_EXEC, seq, flags=rc.FLAG_USE_STAGED_ARGS),
+                seq,
+                label,
+            )
+            if not ok:
+                self._on_event({"kind": "error", "text": note})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def upload_kml(self, file_path: str) -> None:
         """Compress and upload a .kml file to /home/sarx/Desktop/sgc/pi_scripts on the Pi."""
 
@@ -877,6 +937,8 @@ class GroundLauncherApp:
         self._video_popout: Optional[tk.Toplevel] = None
         self._video_popout_label: Optional[tk.Label] = None
         self._scanning_cams = False
+        self._shell_history: list[str] = []
+        self._shell_hist_idx = 0
 
         # Active flag dicts: only keys present here are emitted (unset flags are omitted)
         self._scout_flags: Dict[str, Any] = {
@@ -1140,18 +1202,46 @@ class GroundLauncherApp:
             command=lambda: self._send_cmd(rc.CMD_GET_STATUS),
         ).pack(side="right", padx=(0, 6))
 
-        # --- Mission Planner Messages panel (STATUSTEXT) ---
-        msg_frame = ttk.LabelFrame(left_pane, text="Messages (Pixhawk STATUSTEXT)")
-        msg_frame.pack(fill="both", expand=False, pady=(4, 0))
+        # --- Bottom notebook: Messages (STATUSTEXT) & Pi Shell (ESP Telemetry) ---
+        bottom_tabs = ttk.Notebook(left_pane)
+        bottom_tabs.pack(fill="both", expand=False, pady=(4, 0))
+
+        msg_tab = ttk.Frame(bottom_tabs)
+        bottom_tabs.add(msg_tab, text="Messages (Pixhawk STATUSTEXT)")
         self.msg_text = scrolledtext.ScrolledText(
-            msg_frame, wrap="word", font=("Consolas", 9), height=6,
+            msg_tab, wrap="word", font=("Consolas", 9), height=6,
             state="disabled", bg="#161b22", fg="#f0f6fc",
         )
         self.msg_text.pack(fill="both", expand=True, padx=6, pady=(6, 4))
         ttk.Button(
-            msg_frame, text="Clear Messages",
+            msg_tab, text="Clear Messages",
             command=lambda: self._clear_widget(self.msg_text),
         ).pack(anchor="e", padx=6, pady=(0, 4))
+
+        shell_tab = ttk.Frame(bottom_tabs)
+        bottom_tabs.add(shell_tab, text="Pi Shell (ESP Telemetry)")
+        self.shell_log_text = scrolledtext.ScrolledText(
+            shell_tab, wrap="word", font=("Consolas", 9), height=6,
+            state="disabled", bg="#0d1117", fg="#d2e3f5",
+        )
+        self.shell_log_text.pack(fill="both", expand=True, padx=6, pady=(6, 4))
+        shell_bar = ttk.Frame(shell_tab)
+        shell_bar.pack(fill="x", padx=6, pady=(0, 4))
+        ttk.Label(shell_bar, text="$", font=("Consolas", 10, "bold")).pack(side="left", padx=(0, 4))
+        self.shell_cmd_var = tk.StringVar()
+        self.shell_cmd_entry = ttk.Entry(shell_bar, textvariable=self.shell_cmd_var, font=("Consolas", 9))
+        self.shell_cmd_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.shell_cmd_entry.bind("<Return>", lambda _e: self._run_shell_cmd())
+        self.shell_cmd_entry.bind("<Up>", self._shell_history_up)
+        self.shell_cmd_entry.bind("<Down>", self._shell_history_down)
+        self.shell_run_btn = ttk.Button(shell_bar, text="Run", width=7, command=self._run_shell_cmd)
+        self.shell_run_btn.pack(side="left", padx=(0, 4))
+        self.shell_stop_btn = ttk.Button(shell_bar, text="Stop", width=7, command=self._cancel_shell_cmd)
+        self.shell_stop_btn.pack(side="left", padx=(0, 4))
+        ttk.Button(
+            shell_bar, text="Clear", width=7,
+            command=lambda: self._clear_widget(self.shell_log_text),
+        ).pack(side="left")
 
         # --- Live Video Preview panel (5.8 GHz FPV / USB Capture) ---
         video_frame = ttk.LabelFrame(right_pane, text="Live Video Telemetry (5.8 GHz FPV / USB Capture)")
@@ -1253,8 +1343,50 @@ class GroundLauncherApp:
             self.start_mission_btn,
             self.stop_mission_btn,
             self.upload_kml_btn,
+            self.shell_run_btn,
+            self.shell_stop_btn,
         ):
             btn.configure(state=state)
+
+    def _run_shell_cmd(self) -> None:
+        if not self.bridge:
+            return
+        cmd_text = self.shell_cmd_var.get().strip()
+        if not cmd_text:
+            return
+        if not self._shell_history or self._shell_history[-1] != cmd_text:
+            self._shell_history.append(cmd_text)
+            if len(self._shell_history) > 50:
+                self._shell_history.pop(0)
+        self._shell_hist_idx = len(self._shell_history)
+        self.shell_cmd_var.set("")
+        self._set_note(f"Sending shell command: {cmd_text[:48]}")
+        self.bridge.send_shell_exec(cmd_text)
+
+    def _cancel_shell_cmd(self) -> None:
+        if not self.bridge:
+            return
+        self._set_note("Sending SHELL_CANCEL...")
+        self.bridge.send_command(rc.CMD_SHELL_CANCEL)
+
+    def _shell_history_up(self, _event: Any) -> str:
+        if not self._shell_history:
+            return "break"
+        self._shell_hist_idx = max(0, self._shell_hist_idx - 1)
+        self.shell_cmd_var.set(self._shell_history[self._shell_hist_idx])
+        self.shell_cmd_entry.icursor("end")
+        return "break"
+
+    def _shell_history_down(self, _event: Any) -> str:
+        if not self._shell_history:
+            return "break"
+        self._shell_hist_idx = min(len(self._shell_history), self._shell_hist_idx + 1)
+        if self._shell_hist_idx >= len(self._shell_history):
+            self.shell_cmd_var.set("")
+        else:
+            self.shell_cmd_var.set(self._shell_history[self._shell_hist_idx])
+            self.shell_cmd_entry.icursor("end")
+        return "break"
 
     def _edit_scout_flags(self) -> None:
         def _apply(new_flags: Dict[str, Any]) -> None:
@@ -1541,11 +1673,13 @@ class GroundLauncherApp:
                 )
             elif kind == "log":
                 d = ev["data"]
-                target_widget = (
-                    self.scout_log_text
-                    if d["target"] == rc.TARGET_SCOUT
-                    else self.mission_log_text
-                )
+                target = d["target"]
+                if target == rc.TARGET_SCOUT:
+                    target_widget = self.scout_log_text
+                elif target == rc.TARGET_SHELL:
+                    target_widget = self.shell_log_text
+                else:
+                    target_widget = self.mission_log_text
                 self._append_widget(target_widget, d["line"])
             elif kind == "ack":
                 d = ev["data"]
@@ -1558,6 +1692,8 @@ class GroundLauncherApp:
                         self._append_widget(self.scout_log_text, msg_line)
                     elif cid in (rc.CMD_START_MISSION, rc.CMD_STOP_MISSION):
                         self._append_widget(self.mission_log_text, msg_line)
+                    elif cid in (rc.CMD_SHELL_EXEC, rc.CMD_SHELL_CANCEL):
+                        self._append_widget(self.shell_log_text, msg_line)
             elif kind == "stats":
                 self.io_stats_lbl.configure(
                     text=f"MP UDP RX/TX: {ev['udp_rx']}/{ev['udp_tx']} B | Ser: {ev['ser_rx']}/{ev['ser_tx']} B"
