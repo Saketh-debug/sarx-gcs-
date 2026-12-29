@@ -447,165 +447,6 @@ def estimate_head_ground_position(
     }
 
 
-def _is_already_dropped(
-    cand_lat: float,
-    cand_lon: float,
-    scout_lat: float,
-    scout_lon: float,
-    dropped_points: List[Tuple[float, float]],
-    excl_radius_m: float,
-) -> bool:
-    """Return True if candidate clearly belongs to a previously dropped survivor."""
-    if not dropped_points or excl_radius_m <= 0.0:
-        return False
-    d_scout = haversine_m(scout_lat, scout_lon, cand_lat, cand_lon)
-    min_pin_sep_m = max(0.8, 0.5 * excl_radius_m)
-    for dp_lat, dp_lon in dropped_points:
-        # Allow intentional re-drops when the assigned target pin sits right on a prior drop
-        if haversine_m(dp_lat, dp_lon, scout_lat, scout_lon) < min_pin_sep_m:
-            continue
-        d_prev = haversine_m(dp_lat, dp_lon, cand_lat, cand_lon)
-        if d_prev < excl_radius_m and d_prev < d_scout:
-            return True
-    return False
-
-
-def select_target_detection_earth_frame(
-    dets: List[Dict[str, Any]],
-    scout_lat: float,
-    scout_lon: float,
-    estimator: "RobustTargetEstimator",
-    dropped_points: List[Tuple[float, float]],
-    head_y_ratio: float,
-    lat: float,
-    lon: float,
-    alt_agl_m: float,
-    roll_deg: float,
-    pitch_deg: float,
-    yaw_deg: float,
-    engine: RayCastEngine,
-    cam_offset_xy_m: Tuple[float, float] = (0.0, 0.0),
-    bay_offset_xy_m: Tuple[float, float] = (0.0, 0.0),
-    match_radius_m: float = 4.0,
-    track_gate_m: float = 2.5,
-    leash_m: float = 5.0,
-    dropped_excl_m: float = 1.5,
-    allow_reacquire: bool = False,
-) -> Tuple[Optional[Dict[str, float]], str]:
-    """Select the target person by Earth-frame GPS proximity (handles multiple people).
-
-    - Before acquiring an estimate: picks closest non-dropped person to Scout (lat, lon)
-      within match_radius_m (and leash_m).
-    - After acquiring an estimate: picks closest non-dropped person to smoothed
-      (estimator.lat, estimator.lon) within track_gate_m (soft gate).
-    - If nothing matches track_gate_m for long enough (allow_reacquire=True), falls
-      back to the closest non-dropped person within leash_m so initial tilt/GPS drift
-      never causes a permanent deadlock.
-
-    Returns (est_dict_or_None, reason_tag).
-    """
-    if not dets:
-        return None, "no dets"
-
-    candidates: List[Tuple[Dict[str, float], float, float]] = []
-    saw_dropped = False
-    saw_outside_leash = False
-    for d in dets:
-        est = estimate_head_ground_position(
-            det=d,
-            head_y_ratio=head_y_ratio,
-            lat=lat,
-            lon=lon,
-            alt_agl_m=alt_agl_m,
-            roll_deg=roll_deg,
-            pitch_deg=pitch_deg,
-            yaw_deg=yaw_deg,
-            engine=engine,
-            cam_offset_xy_m=cam_offset_xy_m,
-            bay_offset_xy_m=bay_offset_xy_m,
-        )
-        if est is None:
-            continue
-        d_scout = haversine_m(scout_lat, scout_lon, est["lat"], est["lon"])
-        if d_scout > leash_m:
-            saw_outside_leash = True
-            continue
-        if _is_already_dropped(
-            est["lat"], est["lon"], scout_lat, scout_lon, dropped_points, dropped_excl_m
-        ):
-            saw_dropped = True
-            continue
-        candidates.append((est, d_scout, 0.0))
-
-    if not candidates:
-        if saw_dropped:
-            return None, "only already-dropped nearby"
-        if saw_outside_leash:
-            return None, f"all dets > leash ({leash_m:.1f}m)"
-        return None, "raycast rejected"
-
-    if not estimator.has_estimate:
-        best_est: Optional[Dict[str, float]] = None
-        best_d = float("inf")
-        for est, d_scout, _ in candidates:
-            if d_scout <= match_radius_m and d_scout < best_d:
-                best_est = est
-                best_d = d_scout
-        if best_est is not None:
-            return best_est, "scout_match"
-        return None, f"outside match_radius ({match_radius_m:.1f}m)"
-
-    anchor_lat = float(estimator.lat)  # type: ignore[arg-type]
-    anchor_lon = float(estimator.lon)  # type: ignore[arg-type]
-    best_gated: Optional[Dict[str, float]] = None
-    best_gated_d = float("inf")
-    best_fallback: Optional[Dict[str, float]] = None
-    best_fallback_d = float("inf")
-    for est, d_scout, _ in candidates:
-        d_anchor = haversine_m(anchor_lat, anchor_lon, est["lat"], est["lon"])
-        if d_anchor <= track_gate_m and d_anchor < best_gated_d:
-            best_gated = est
-            best_gated_d = d_anchor
-        if d_anchor < best_fallback_d:
-            best_fallback = est
-            best_fallback_d = d_anchor
-
-    if best_gated is not None:
-        return best_gated, "track_lock"
-    if allow_reacquire and best_fallback is not None:
-        return best_fallback, "reacquire"
-    return None, f"outside track_gate ({track_gate_m:.1f}m)"
-
-
-def project_ground_gps_norm(
-    target_lat: float,
-    target_lon: float,
-    drone_lat: float,
-    drone_lon: float,
-    alt_agl_m: float,
-    roll_deg: float,
-    pitch_deg: float,
-    yaw_deg: float,
-    engine: RayCastEngine,
-) -> Optional[Tuple[float, float]]:
-    """Project an Earth-fixed GPS ground point into normalized image coords (u, v)."""
-    if alt_agl_m <= 0.3 or engine.camera.width <= 0 or engine.camera.height <= 0:
-        return None
-    geo_tlm = GeoTelemetry(
-        timestamp=0.0,
-        latitude=drone_lat,
-        longitude=drone_lon,
-        altitude_agl=alt_agl_m,
-        yaw_deg=yaw_deg,
-        pitch_deg=pitch_deg,
-        roll_deg=roll_deg,
-    )
-    uv = engine.ground_point_to_pixel(target_lat, target_lon, geo_tlm)
-    if uv is None:
-        return None
-    return uv[0] / float(engine.camera.width), uv[1] / float(engine.camera.height)
-
-
 def evaluate_lock_conditions(
     roll_deg: float,
     pitch_deg: float,
@@ -892,8 +733,6 @@ def _send_live_overlay(
     alt_src: str = "EKF",
     cam_offset_xy_m: Tuple[float, float] = (0.0, 0.0),
     bay_offset_xy_m: Tuple[float, float] = (0.0, 0.0),
-    target_anchor_norm: Optional[Tuple[float, float]] = None,
-    scout_pin_norm: Optional[Tuple[float, float]] = None,
 ) -> Optional[Tuple[float, float]]:
     nadir = project_nadir_pixel_norm(
         engine.camera,
@@ -913,27 +752,23 @@ def _send_live_overlay(
     if alt_agl_m > 0.3 and engine.camera.width > 0:
         circle_r_px = (circle_radius_m / alt_agl_m) * engine.camera.fx
         circle_r_norm = max(0.01, min(0.49, circle_r_px / float(engine.camera.width)))
-    payload: Dict[str, Any] = {
-        "nadir_x": round(nadir[0], 4),
-        "nadir_y": round(nadir[1], 4),
-        "circle_r_norm": round(circle_r_norm, 4),
-        "circle_m": round(circle_radius_m, 2),
-        "dist_m": round(dist_m, 2) if dist_m is not None else None,
-        "roll_deg": round(roll_deg, 1),
-        "pitch_deg": round(pitch_deg, 1),
-        "phase": phase,
-        "level_ok": bool(level_ok),
-        "rate_ok": bool(rate_ok),
-        "settled_ok": bool(settled_ok),
-        "locked": bool(locked),
-        "alt_src": alt_src,
-        "target_x": round(target_anchor_norm[0], 4) if target_anchor_norm is not None else None,
-        "target_y": round(target_anchor_norm[1], 4) if target_anchor_norm is not None else None,
-    }
-    if scout_pin_norm is not None:
-        payload["scout_x"] = round(scout_pin_norm[0], 4)
-        payload["scout_y"] = round(scout_pin_norm[1], 4)
-    vision.send_overlay(payload)
+    vision.send_overlay(
+        {
+            "nadir_x": round(nadir[0], 4),
+            "nadir_y": round(nadir[1], 4),
+            "circle_r_norm": round(circle_r_norm, 4),
+            "circle_m": round(circle_radius_m, 2),
+            "dist_m": round(dist_m, 2) if dist_m is not None else None,
+            "roll_deg": round(roll_deg, 1),
+            "pitch_deg": round(pitch_deg, 1),
+            "phase": phase,
+            "level_ok": bool(level_ok),
+            "rate_ok": bool(rate_ok),
+            "settled_ok": bool(settled_ok),
+            "locked": bool(locked),
+            "alt_src": alt_src,
+        }
+    )
     return nadir
 
 
@@ -967,23 +802,14 @@ def center_on_head(
     timeout_s: float,
     phase: str = "CENTER",
     hold_yaw_deg: Optional[float] = None,
-    scout_lat: Optional[float] = None,
-    scout_lon: Optional[float] = None,
-    dropped_points: Optional[List[Tuple[float, float]]] = None,
 ) -> Tuple[bool, bool, int, float, float]:
     """Attitude-compensated Earth-fixed head centering using deadbanded goto() + sliding lock gate.
-
-    Associates detections in Earth-frame GPS anchored to the Scout geotag (before lock)
-    and smoothed estimator (after lock), excluding already-dropped survivors.
 
     When hold_yaw_deg is provided, holds that compass heading throughout centering so
     ArduCopter does not whip the nose around small target corrections.
 
     Returns (abort_ok, centered_ok, updated_guided_lost, best_lat, best_lon).
     """
-    ref_lat = hold_lat if scout_lat is None else float(scout_lat)
-    ref_lon = hold_lon if scout_lon is None else float(scout_lon)
-    excl_pts = dropped_points if dropped_points is not None else []
     cam_off = (float(args.cam_offset_x_m), float(args.cam_offset_y_m))
     bay_off = (float(args.bay_offset_x_m), float(args.bay_offset_y_m))
     lock_gate = SlidingWindowLockGate(
@@ -998,7 +824,6 @@ def center_on_head(
     start_ts = time.time()
     last_log = 0.0
     last_seq = -1
-    last_match_mono = time.monotonic()
     rs_ema = 0.0
     ps_ema = 0.0
     ema_init = False
@@ -1082,19 +907,11 @@ def center_on_head(
         settled_ok = cond["settled_ok"]
         att_valid = abs(roll_s) <= args.max_att_deg and abs(pitch_s) <= args.max_att_deg
 
+        det = select_best_detection_for_nadir(dets, args.head_y_ratio, live_nadir) if fresh else None
         est: Optional[Dict[str, float]] = None
-        sel_reason = "no fresh target"
-        if fresh and att_valid and tlm.lat != 0.0 and tlm.lon != 0.0:
-            allow_reacquire = (
-                estimator.has_estimate
-                and (now_mono - last_match_mono) >= float(args.reacquire_after_s)
-            )
-            est, sel_reason = select_target_detection_earth_frame(
-                dets=dets,
-                scout_lat=ref_lat,
-                scout_lon=ref_lon,
-                estimator=estimator,
-                dropped_points=excl_pts,
+        if det is not None and att_valid and tlm.lat != 0.0 and tlm.lon != 0.0:
+            est = estimate_head_ground_position(
+                det=det,
                 head_y_ratio=args.head_y_ratio,
                 lat=tlm.lat,
                 lon=tlm.lon,
@@ -1105,26 +922,7 @@ def center_on_head(
                 engine=engine,
                 cam_offset_xy_m=cam_off,
                 bay_offset_xy_m=bay_off,
-                match_radius_m=float(args.match_radius_m),
-                track_gate_m=float(args.track_gate_m),
-                leash_m=float(args.leash_m),
-                dropped_excl_m=float(args.dropped_excl_m),
-                allow_reacquire=allow_reacquire,
             )
-            if est is not None:
-                last_match_mono = now_mono
-        elif fresh and not att_valid:
-            sel_reason = "tilt too high for raycast"
-
-        target_anchor_norm = (est["anchor_x"], est["anchor_y"]) if est is not None else None
-        scout_pin_norm = (
-            project_ground_gps_norm(
-                ref_lat, ref_lon, tlm.lat, tlm.lon, alt_agl,
-                tlm.roll_deg, tlm.pitch_deg, yaw_fallback, engine,
-            )
-            if tlm.lat != 0.0 and tlm.lon != 0.0
-            else None
-        )
 
         is_new_frame = fseq > 0 and fseq != last_seq
         if est is not None and is_new_frame:
@@ -1187,12 +985,11 @@ def center_on_head(
                     alt_agl, circle_radius_m, phase, est["dist_m"],
                     level_ok, settled_ok, locked=True, rate_ok=rate_ok, alt_src=alt_src,
                     cam_offset_xy_m=cam_off, bay_offset_xy_m=bay_off,
-                    target_anchor_norm=target_anchor_norm, scout_pin_norm=scout_pin_norm,
                 )
                 return True, True, guided_lost, cmd_lat, cmd_lon
         else:
             if est is None:
-                last_blockers = sel_reason
+                last_blockers = "no fresh target" if not fresh else "tilt too high for raycast"
             else:
                 gates = []
                 if not in_circle:
@@ -1224,7 +1021,6 @@ def center_on_head(
             alt_agl, circle_radius_m, phase, dist_m,
             level_ok, settled_ok, locked=locked_now, rate_ok=rate_ok, alt_src=alt_src,
             cam_offset_xy_m=cam_off, bay_offset_xy_m=bay_off,
-            target_anchor_norm=target_anchor_norm, scout_pin_norm=scout_pin_norm,
         )
         time.sleep(0.1)
 
@@ -1368,11 +1164,6 @@ def run_mission(args: argparse.Namespace) -> int:
         f"({args.lock_window_s:.1f}s) | deadband={args.goto_deadband_m:.2f}m | "
         f"hdg_lock={'off' if args.no_lock_heading else 'on'} | "
         f"rf={'off' if args.no_rangefinder else 'auto'}"
-    )
-    print(
-        f"  Target Gate    : match<={args.match_radius_m:.1f}m | track<={args.track_gate_m:.1f}m "
-        f"(reacq={args.reacquire_after_s:.1f}s) | leash<={args.leash_m:.1f}m | "
-        f"dropped_excl<={args.dropped_excl_m:.1f}m"
     )
     print(
         f"  Lever Arms     : cam=({args.cam_offset_x_m:+.2f},{args.cam_offset_y_m:+.2f})m | "
@@ -1595,7 +1386,6 @@ def run_mission(args: argparse.Namespace) -> int:
 
         # Deliver payload to each survivor target
         drops_done = 0
-        dropped_points: List[Tuple[float, float]] = []
         for idx, tgt in enumerate(targets):
             tid = int(tgt["id"])
             t_lat = float(tgt["lat"])
@@ -1678,9 +1468,6 @@ def run_mission(args: argparse.Namespace) -> int:
                     timeout_s=max(args.center_timeout, args.search_wait),
                     phase="CENTER",
                     hold_yaw_deg=hold_yaw_deg,
-                    scout_lat=t_lat,
-                    scout_lon=t_lon,
-                    dropped_points=dropped_points,
                 )
                 if not ok:
                     return 1
@@ -1703,7 +1490,6 @@ def run_mission(args: argparse.Namespace) -> int:
                     )
                     desc_start = time.time()
                     desc_last_seq = -1
-                    desc_last_match_mono = time.monotonic()
                     while True:
                         tlm = mav.snapshot()
                         ok, guided_lost = check_guided_and_armed(tlm, guided_lost)
@@ -1725,39 +1511,20 @@ def run_mission(args: argparse.Namespace) -> int:
                         alt_agl, alt_src = get_effective_agl_m(
                             tlm, drop_alt, use_rangefinder=not args.no_rangefinder, now_mono=now_mono
                         )
+                        nadir = project_nadir_pixel_norm(
+                            ray_engine.camera, tlm.roll_deg, tlm.pitch_deg, yaw_fb,
+                            ray_engine.mount_pitch_deg, ray_engine.mount_roll_deg, ray_engine.mount_yaw_deg,
+                            bay_offset_xy_m=bay_off, cam_offset_xy_m=cam_off, alt_agl_m=alt_agl,
+                        ) or (0.5, 0.5)
+                        det = select_best_detection_for_nadir(dets, args.head_y_ratio, nadir) if fresh else None
                         dist_m: Optional[float] = None
-                        desc_anchor_norm: Optional[Tuple[float, float]] = None
-                        if fresh and abs(r_s) <= args.max_att_deg and abs(p_s) <= args.max_att_deg and tlm.lat != 0.0:
-                            desc_reacquire = (
-                                estimator.has_estimate
-                                and (now_mono - desc_last_match_mono) >= float(args.reacquire_after_s)
-                            )
-                            est, _ = select_target_detection_earth_frame(
-                                dets=dets,
-                                scout_lat=t_lat,
-                                scout_lon=t_lon,
-                                estimator=estimator,
-                                dropped_points=dropped_points,
-                                head_y_ratio=args.head_y_ratio,
-                                lat=tlm.lat,
-                                lon=tlm.lon,
-                                alt_agl_m=alt_agl,
-                                roll_deg=r_s,
-                                pitch_deg=p_s,
-                                yaw_deg=y_s,
-                                engine=ray_engine,
-                                cam_offset_xy_m=cam_off,
-                                bay_offset_xy_m=bay_off,
-                                match_radius_m=float(args.match_radius_m),
-                                track_gate_m=float(args.track_gate_m),
-                                leash_m=float(args.leash_m),
-                                dropped_excl_m=float(args.dropped_excl_m),
-                                allow_reacquire=desc_reacquire,
+                        if det is not None and abs(r_s) <= args.max_att_deg and abs(p_s) <= args.max_att_deg and tlm.lat != 0.0:
+                            est = estimate_head_ground_position(
+                                det, args.head_y_ratio, tlm.lat, tlm.lon, alt_agl, r_s, p_s, y_s, ray_engine,
+                                cam_offset_xy_m=cam_off, bay_offset_xy_m=bay_off,
                             )
                             if est is not None:
-                                desc_last_match_mono = now_mono
                                 dist_m = est["dist_m"]
-                                desc_anchor_norm = (est["anchor_x"], est["anchor_y"])
                                 if fseq > 0 and fseq != desc_last_seq:
                                     tgt_lat, tgt_lon, _ = estimator.update(est["lat"], est["lon"])
                                     drop_lat, drop_lon = compute_bay_command_latlon(
@@ -1765,14 +1532,6 @@ def run_mission(args: argparse.Namespace) -> int:
                                     )
                                     desc_last_seq = fseq
 
-                        scout_pin_norm = (
-                            project_ground_gps_norm(
-                                t_lat, t_lon, tlm.lat, tlm.lon, alt_agl,
-                                tlm.roll_deg, tlm.pitch_deg, yaw_fb, ray_engine,
-                            )
-                            if tlm.lat != 0.0 and tlm.lon != 0.0
-                            else None
-                        )
                         if desc_goto_gate.should_send(drop_lat, drop_lon, drop_alt, now_mono):
                             _send_goto(mav, drop_lat, drop_lon, drop_alt, hold_yaw_deg=hold_yaw_deg)
                             desc_goto_gate.record_sent(drop_lat, drop_lon, drop_alt, now_mono)
@@ -1786,7 +1545,6 @@ def run_mission(args: argparse.Namespace) -> int:
                             desc_cond["attitude_ok"], desc_cond["settled_ok"],
                             locked=False, rate_ok=desc_cond["rate_ok"], alt_src=alt_src,
                             cam_offset_xy_m=cam_off, bay_offset_xy_m=bay_off,
-                            target_anchor_norm=desc_anchor_norm, scout_pin_norm=scout_pin_norm,
                         )
                         time.sleep(0.1)
 
@@ -1808,9 +1566,6 @@ def run_mission(args: argparse.Namespace) -> int:
                         timeout_s=args.recenter_timeout,
                         phase="LOCK",
                         hold_yaw_deg=hold_yaw_deg,
-                        scout_lat=t_lat,
-                        scout_lon=t_lon,
-                        dropped_points=dropped_points,
                     )
                     if not ok:
                         return 1
@@ -1838,9 +1593,6 @@ def run_mission(args: argparse.Namespace) -> int:
                 servo_state[ch] = new_pwm
                 if not ok:
                     return 1
-                served_lat = float(estimator.lat) if estimator.has_estimate else drop_lat
-                served_lon = float(estimator.lon) if estimator.has_estimate else drop_lon
-                dropped_points.append((served_lat, served_lon))
                 drops_done += 1
             finally:
                 # Always restore cruise speed before climbing/transiting to next target or RTL
@@ -1964,11 +1716,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--bay-offset-y-m", type=float, default=0.0, help="Payload bay Y offset in body FRD frame (+right, m)")
     p.add_argument("--smooth-window", type=int, default=5, help="Median filter window for head GPS estimates")
     p.add_argument("--outlier-jump-m", type=float, default=4.0, help="Reject single-frame GPS jumps above this (m)")
-    p.add_argument("--match-radius-m", type=float, default=4.0, help="Initial Earth-frame match radius around Scout GPS (m)")
-    p.add_argument("--track-gate-m", type=float, default=2.5, help="Soft association radius around locked estimate (m)")
-    p.add_argument("--leash-m", type=float, default=5.0, help="Max allowed target distance from Scout GPS (m)")
-    p.add_argument("--reacquire-after-s", type=float, default=2.0, help="Allow widening from track gate to leash after this dropout (s)")
-    p.add_argument("--dropped-excl-m", type=float, default=1.5, help="Exclude candidates closer than this to a prior drop (m)")
     p.add_argument("--recenter-timeout", type=float, default=10.0, help="Max seconds for final drop-alt lock")
     p.add_argument("--hfov", type=float, default=None, help="Override camera HFOV (deg; disables calibration file)")
     p.add_argument("--calibration-file", default=None, help="Override camera calibration YAML path")

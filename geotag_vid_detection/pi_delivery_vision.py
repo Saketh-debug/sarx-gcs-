@@ -136,36 +136,6 @@ def select_primary_detection(
     return best_idx, best_info
 
 
-def select_detection_near_anchor(
-    det_snapshot: List[Dict[str, Any]],
-    head_y_ratio: float,
-    center_tol: float,
-    target_norm: Tuple[float, float],
-    center_norm: Tuple[float, float] = (0.5, 0.5),
-    max_match_dist: float = 0.12,
-) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
-    """Match the controller-selected head anchor inside det_snapshot (returns err relative to center_norm)."""
-    tx, ty = float(target_norm[0]), float(target_norm[1])
-    best_idx: Optional[int] = None
-    best_info: Optional[Dict[str, Any]] = None
-    best_match_d = float("inf")
-    for idx, d in enumerate(det_snapshot):
-        info = compute_head_error(
-            d,
-            head_y_ratio=head_y_ratio,
-            center_tol=center_tol,
-            center_norm=center_norm,
-        )
-        match_d = math.hypot(info["anchor_x"] - tx, info["anchor_y"] - ty)
-        if match_d < best_match_d:
-            best_match_d = match_d
-            best_idx = idx
-            best_info = info
-    if best_match_d > max_match_dist:
-        return None, None
-    return best_idx, best_info
-
-
 def draw_delivery_overlay(
     frame,
     det_snapshot: List[Dict[str, Any]],
@@ -196,26 +166,11 @@ def draw_delivery_overlay(
         cx, cy = opt_cx, opt_cy
         cx_draw, cy_draw = cx, cy
 
-    has_target_hint = use_dyn and ("target_x" in overlay or "target_y" in overlay)
-    if not det_snapshot or standby:
-        primary_idx, primary_info = None, None
-    elif has_target_hint:
-        if overlay.get("target_x") is not None and overlay.get("target_y") is not None:
-            target_norm = (float(overlay["target_x"]), float(overlay["target_y"]))
-            primary_idx, primary_info = select_detection_near_anchor(
-                det_snapshot,
-                head_y_ratio=head_y_ratio,
-                center_tol=center_tol,
-                target_norm=target_norm,
-                center_norm=nadir_norm,
-            )
-        else:
-            # Controller explicitly has no matched target (e.g. bystanders outside gate)
-            primary_idx, primary_info = None, None
-    else:
-        primary_idx, primary_info = select_primary_detection(
-            det_snapshot, head_y_ratio, center_tol, center_norm=nadir_norm
-        )
+    primary_idx, primary_info = (
+        select_primary_detection(det_snapshot, head_y_ratio, center_tol, center_norm=nadir_norm)
+        if (det_snapshot and not standby)
+        else (None, None)
+    )
     aligned = bool(overlay.get("locked", False)) if use_dyn else bool(primary_info and primary_info["aligned"])
 
     # Color palette (BGR)
@@ -264,26 +219,6 @@ def draw_delivery_overlay(
         1,
         cv2.LINE_AA,
     )
-
-    # 2b. Optional Scout GPS pin marker (shows which person the controller is anchored to)
-    if use_dyn and overlay.get("scout_x") is not None and overlay.get("scout_y") is not None:
-        sx = int(round(float(overlay["scout_x"]) * w))
-        sy = int(round(float(overlay["scout_y"]) * h))
-        if 0 <= sx < w and 36 <= sy < h:
-            d_sz = 6
-            pts = [(sx, sy - d_sz), (sx + d_sz, sy), (sx, sy + d_sz), (sx - d_sz, sy)]
-            for i in range(4):
-                cv2.line(frame, pts[i], pts[(i + 1) % 4], (255, 220, 0), 2, cv2.LINE_AA)
-            cv2.putText(
-                frame,
-                "PIN",
-                (min(w - 36, sx + 8), max(50, sy - 6)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.38,
-                (255, 220, 0),
-                1,
-                cv2.LINE_AA,
-            )
 
     # 3. Person bounding boxes & head anchors
     if not standby:
