@@ -804,6 +804,262 @@ class ArgsReceiver:
         return self.staged.pop(cmd_id, None)
 
 
+def _split_utf8_chunks(text: str, max_bytes: int = rc.MAX_BODY_SIZE - 1) -> list[str]:
+    """Split text into chunks that each encode to <= max_bytes in UTF-8."""
+    if max_bytes <= 0 or not text:
+        return []
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return [text]
+    chunks: list[str] = []
+    start = 0
+    while start < len(raw):
+        end = min(start + max_bytes, len(raw))
+        # Avoid splitting inside a multi-byte UTF-8 character
+        while end < len(raw) and (raw[end] & 0xC0) == 0x80:
+            end -= 1
+        if end == start:
+            end = min(start + max_bytes, len(raw))
+        chunks.append(raw[start:end].decode("utf-8", errors="replace"))
+        start = end
+    return chunks
+
+
+class ShellRunner:
+    """Runs one-shot shell commands safely with a line cap, timeout, and cancel support.
+
+    Output is written to a dedicated lower-priority queue so Vision/Mission logs
+    and MAVLink heartbeats are never displaced by chatty shell commands.
+    """
+
+    def __init__(
+        self,
+        default_cwd: str,
+        log_queue: "queue.Queue[Tuple[int, str]]",
+        timeout_s: float = 30.0,
+        max_lines: int = 200,
+    ) -> None:
+        self._cwd = default_cwd if os.path.isdir(default_cwd) else os.getcwd()
+        self._log_queue = log_queue
+        self.timeout_s = max(1.0, float(timeout_s))
+        self.max_lines = max(10, int(max_lines))
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._cancelled = False
+        self._timed_out = False
+        self._truncated = False
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._proc is not None
+
+    def _enqueue(self, text: str) -> None:
+        cleaned = text.rstrip("\r\n")
+        if not cleaned:
+            return
+        if self._log_queue.full():
+            try:
+                self._log_queue.get_nowait()
+            except queue.Empty:
+                pass
+        try:
+            self._log_queue.put_nowait((rc.TARGET_SHELL, cleaned))
+        except queue.Full:
+            pass
+
+    def _try_handle_cd(self, cmd_str: str) -> Optional[Tuple[bool, str]]:
+        """Handle standalone `cd` / `cd <dir>` so cwd persists across commands."""
+        stripped = cmd_str.strip()
+        if stripped != "cd" and not stripped.startswith("cd "):
+            return None
+        # Do not intercept compound commands like `cd foo && ls`
+        if any(sep in stripped for sep in ("&&", "||", ";", "|", "\n")):
+            return None
+        try:
+            parts = shlex.split(stripped)
+        except ValueError as exc:
+            return False, f"cd: {exc}"
+        if len(parts) > 2:
+            return False, "cd: too many arguments"
+        target = os.path.expanduser(parts[1]) if len(parts) == 2 else os.path.expanduser("~")
+        if not os.path.isabs(target):
+            target = os.path.join(self._cwd, target)
+        target = os.path.normpath(target)
+        if not os.path.isdir(target):
+            self._enqueue(f"cd: {target}: No such directory")
+            return False, f"cd failed: {target}"
+        self._cwd = target
+        self._enqueue(f"$ {stripped}")
+        self._enqueue(self._cwd)
+        return True, f"cwd -> {self._cwd}"
+
+    def _kill_proc_group(self, proc: subprocess.Popen, force: bool = False) -> None:
+        if proc.poll() is not None:
+            return
+        if os.name == "posix":
+            sig_order = (
+                ((signal.SIGKILL, 0.3),)
+                if force
+                else ((signal.SIGINT, 1.0), (signal.SIGTERM, 1.0), (signal.SIGKILL, 0.3))
+            )
+            for sig, wait_s in sig_order:
+                if proc.poll() is not None:
+                    return
+                try:
+                    os.killpg(proc.pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    return
+                deadline = time.time() + wait_s
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        return
+                    time.sleep(0.05)
+        else:
+            try:
+                res = subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                )
+                if res.returncode != 0 and proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                try:
+                    if force:
+                        proc.kill()
+                    else:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=1.5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                except Exception:
+                    pass
+
+    def start(self, cmd_str: str) -> Tuple[bool, str]:
+        cleaned = cmd_str.strip()
+        if not cleaned:
+            return False, "Empty command"
+
+        with self._lock:
+            if self._proc is not None:
+                return False, "Shell command already running (cancel it first)"
+
+        cd_res = self._try_handle_cd(cleaned)
+        if cd_res is not None:
+            return cd_res
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        cwd = self._cwd if os.path.isdir(self._cwd) else os.getcwd()
+
+        popen_kwargs: Dict[str, Any] = {
+            "cwd": cwd,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "bufsize": 1,
+            "env": env,
+            "errors": "replace",
+        }
+        try:
+            if os.name == "posix":
+                popen_kwargs["start_new_session"] = True
+                proc = subprocess.Popen(["bash", "-lc", cleaned], **popen_kwargs)
+            else:
+                popen_kwargs["shell"] = True
+                proc = subprocess.Popen(cleaned, **popen_kwargs)
+        except Exception as exc:
+            return False, f"Shell exec failed: {exc}"
+
+        with self._lock:
+            self._proc = proc
+            self._cancelled = False
+            self._timed_out = False
+            self._truncated = False
+
+        self._enqueue(f"$ {cleaned}")
+
+        def _watchdog() -> None:
+            with self._lock:
+                if self._proc is not proc or proc.poll() is not None:
+                    return
+                self._timed_out = True
+            self._kill_proc_group(proc)
+
+        timer = threading.Timer(self.timeout_s, _watchdog)
+        timer.daemon = True
+        timer.start()
+
+        threading.Thread(
+            target=self._reader_loop, args=(proc, timer), daemon=True
+        ).start()
+        return True, f"Running shell cmd (pid={proc.pid})"
+
+    def cancel(self) -> Tuple[bool, str]:
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None:
+                return False, "No shell command running"
+            self._cancelled = True
+
+        def _stopper() -> None:
+            self._kill_proc_group(proc)
+
+        threading.Thread(target=_stopper, daemon=True).start()
+        return True, "Cancelling shell command..."
+
+    def shutdown(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._cancelled = True
+        if proc is not None and proc.poll() is None:
+            self._kill_proc_group(proc)
+
+    def _reader_loop(self, proc: subprocess.Popen, timer: threading.Timer) -> None:
+        lines_sent = 0
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                for part in _split_utf8_chunks(line):
+                    if lines_sent >= self.max_lines:
+                        with self._lock:
+                            self._truncated = True
+                        self._kill_proc_group(proc)
+                        break
+                    self._enqueue(part)
+                    lines_sent += 1
+                if self._truncated:
+                    break
+        except Exception as exc:
+            self._enqueue(f"[shell reader error] {exc}")
+        finally:
+            timer.cancel()
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            code = proc.wait()
+            with self._lock:
+                cancelled = self._cancelled
+                timed_out = self._timed_out
+                truncated = self._truncated
+            if truncated:
+                self._enqueue(f"[shell output truncated at {self.max_lines} lines]")
+            elif timed_out:
+                self._enqueue(f"[shell timed out after {self.timeout_s:.0f}s]")
+            elif cancelled:
+                self._enqueue(f"[shell cancelled, exit {code}]")
+            else:
+                self._enqueue(f"[shell exit {code}]")
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+
+
 class PiCommandBridge:
     def __init__(
         self,
@@ -811,12 +1067,16 @@ class PiCommandBridge:
         base_dir: str,
         use_tmux: bool = False,
         sysid: Optional[int] = None,
+        shell_enabled: bool = True,
+        shell_timeout: float = 30.0,
+        shell_max_lines: int = 200,
     ) -> None:
         self.conn_str = conn_str
         self.base_dir = os.path.abspath(os.path.expanduser(base_dir))
         self.use_tmux = use_tmux
         self._fixed_sysid = sysid
         self.sysid = int(sysid) if sysid is not None else 1
+        self.shell_enabled = shell_enabled
         self.kml_rx = KmlReceiver(os.path.join(self.base_dir, "pi_scripts"))
         self.targets_rx = TargetsReceiver(os.path.join(self.base_dir, "pi_scripts"))
         self.args_rx = ArgsReceiver()
@@ -836,6 +1096,13 @@ class PiCommandBridge:
         self._fc_hb_lost = False
         self._fc_hb_never_warned = False
         self._log_queue: "queue.Queue[Tuple[int, str]]" = queue.Queue(maxsize=200)
+        self._shell_log_queue: "queue.Queue[Tuple[int, str]]" = queue.Queue(maxsize=200)
+        self.shell = ShellRunner(
+            default_cwd=self.base_dir,
+            log_queue=self._shell_log_queue,
+            timeout_s=shell_timeout,
+            max_lines=shell_max_lines,
+        )
         self._recent_cmds: Dict[Tuple[int, int], float] = {}
         self._seq_out = 0
         self._survivor_lock = threading.Lock()
@@ -1157,6 +1424,23 @@ class PiCommandBridge:
                         self._last_survivor_tx.pop(sid, None)
                 total = len(self._survivors_by_id)
             ok, note = True, f"Syncing survivors > {since_id} (total={total})"
+        elif cmd_id == rc.CMD_SHELL_EXEC:
+            if not self.shell_enabled:
+                ok, note = False, "Remote shell is disabled (--no-shell)"
+            else:
+                shell_cmd = arg
+                if flags & rc.FLAG_USE_STAGED_ARGS:
+                    staged = self.args_rx.pop_staged(cmd_id)
+                    if isinstance(staged, dict) and isinstance(staged.get("cmd"), str):
+                        shell_cmd = staged["cmd"]
+                    else:
+                        shell_cmd = ""
+                ok, note = self.shell.start(shell_cmd)
+        elif cmd_id == rc.CMD_SHELL_CANCEL:
+            if not self.shell_enabled:
+                ok, note = False, "Remote shell is disabled (--no-shell)"
+            else:
+                ok, note = self.shell.cancel()
         else:
             ok, note = False, f"Unknown cmd {cmd_id}"
 
@@ -1315,10 +1599,19 @@ class PiCommandBridge:
 
     def _log_sender_loop(self) -> None:
         while self._running:
+            item: Optional[Tuple[int, str]] = None
+            # Always prioritize Vision/Mission logs over remote shell output.
             try:
-                target_id, line = self._log_queue.get(timeout=0.2)
+                item = self._log_queue.get_nowait()
             except queue.Empty:
-                continue
+                try:
+                    item = self._shell_log_queue.get_nowait()
+                except queue.Empty:
+                    try:
+                        item = self._log_queue.get(timeout=0.08)
+                    except queue.Empty:
+                        continue
+            target_id, line = item
             try:
                 payload = rc.make_log(target_id, line, seq=self._next_seq())
                 self.send_tunnel(payload)
@@ -1476,6 +1769,7 @@ class PiCommandBridge:
         finally:
             self._running = False
             signal.signal(signal.SIGTERM, prev_sigterm)
+            self.shell.shutdown()
             if self.mission.is_running():
                 self.mission.stop()
             self._cleanup_stale_mission(14552)
@@ -1508,9 +1802,34 @@ def main() -> None:
         default="auto",
         help="MAVLink System ID for this Pi Bridge ('auto' detects from local Pixhawk HEARTBEAT, or integer e.g. 1/2/3)",
     )
+    parser.add_argument(
+        "--no-shell",
+        action="store_true",
+        help="Disable remote shell command execution (CMD_SHELL_EXEC / CMD_SHELL_CANCEL)",
+    )
+    parser.add_argument(
+        "--shell-timeout",
+        type=float,
+        default=30.0,
+        help="Per-command timeout in seconds for remote shell commands (default: 30)",
+    )
+    parser.add_argument(
+        "--shell-max-lines",
+        type=int,
+        default=200,
+        help="Maximum transmitted output lines per remote shell command (default: 200)",
+    )
     args = parser.parse_args()
     fixed_sysid = None if str(args.sysid).strip().lower() == "auto" else int(args.sysid)
-    PiCommandBridge(args.conn, args.base_dir, use_tmux=args.tmux, sysid=fixed_sysid).run()
+    PiCommandBridge(
+        args.conn,
+        args.base_dir,
+        use_tmux=args.tmux,
+        sysid=fixed_sysid,
+        shell_enabled=not args.no_shell,
+        shell_timeout=args.shell_timeout,
+        shell_max_lines=args.shell_max_lines,
+    ).run()
 
 
 if __name__ == "__main__":
