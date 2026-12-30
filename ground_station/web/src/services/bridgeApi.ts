@@ -3,6 +3,7 @@ import type {
   BridgeEvent,
   FlagValues,
   KmlPreview,
+  LogSessionStatus,
   PortInfo,
   TileCacheStats,
   TileRegionEstimate,
@@ -196,6 +197,17 @@ export const bridgeApi = {
     return request<TileCacheStats>('/api/tiles/cache_clear', {
       method: 'POST',
       body: JSON.stringify(layer ? { layer } : {}),
+    });
+  },
+
+  getLogsStatus(): Promise<LogSessionStatus> {
+    return request<LogSessionStatus>('/api/logs/status');
+  },
+
+  openLogsFolder(): Promise<{ ok: boolean; path: string }> {
+    return request<{ ok: boolean; path: string }>('/api/logs/open_folder', {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
   },
 

@@ -6,6 +6,7 @@ import type {
   FlagValues,
   IOStats,
   KmlPreview,
+  LogSessionStatus,
   PortInfo,
   ProcessStatus,
   SurvivorEntry,
@@ -88,6 +89,7 @@ export default function App() {
   const [missionLogs, setMissionLogs] = useState<string[]>([]);
   const [messages, setMessages] = useState<string[]>([]);
   const [shellLogs, setShellLogs] = useState<string[]>([]);
+  const [logStatus, setLogStatus] = useState<LogSessionStatus | null>(null);
 
   // Survivors
   const [survivors, setSurvivors] = useState<Record<number, SurvivorEntry>>({});
@@ -228,6 +230,7 @@ export default function App() {
           setServoRaw(s.servo_raw || {});
           setStats(s.stats);
           setVideoStatus(s.video);
+          if (s.logs) setLogStatus(s.logs);
           if (s.note) setNote(s.note);
           break;
         }
@@ -388,6 +391,9 @@ export default function App() {
         case 'tile_cache_progress':
           setTileJob(ev.data);
           break;
+        case 'log_status':
+          setLogStatus(ev.data);
+          break;
         case 'error':
         case 'info':
           setNote(ev.text);
@@ -414,6 +420,7 @@ export default function App() {
         setTargetFiles(data.target_files);
         setActiveScoutScript(data.default_scout_script);
         setActiveMissionScript(data.default_mission_script);
+        if (data.state.logs) setLogStatus(data.state.logs);
 
         const sDefaults: Record<string, FlagValues> = {};
         for (const s of data.scout_scripts) {
@@ -848,6 +855,13 @@ export default function App() {
     }
   };
 
+  const handleOpenLogsFolder = () => {
+    bridgeApi
+      .openLogsFolder()
+      .then((res) => setNote(`[Logs] Opened ${res.path}`))
+      .catch((err) => setNote(`[Logs ERR] ${err instanceof Error ? err.message : String(err)}`));
+  };
+
   const handleSetServo = (channel: number, angle: number) => {
     setServoStatusText(`Sending ch${channel} → ${angle}°...`);
     setServoStatusOk(null);
@@ -1007,6 +1021,8 @@ export default function App() {
             survivors={survivorList}
             connected={connected}
             uploadingTargets={uploadingTargets}
+            logStatus={logStatus}
+            onOpenLogsFolder={handleOpenLogsFolder}
             onClearScoutLogs={() => setScoutLogs([])}
             onClearMissionLogs={() => setMissionLogs([])}
             onClearMessages={() => setMessages([])}
@@ -1145,6 +1161,15 @@ export default function App() {
         <div className="flex items-center gap-3 shrink-0 font-mono">
           {demoMode && <span className="text-amber-300 font-bold">DEMO SIM</span>}
           {isTauriRuntime() && <span className="text-sky-300 font-bold">TAURI</span>}
+          {logStatus && (
+            <button
+              onClick={handleOpenLogsFolder}
+              className="text-emerald-300/90 hover:text-emerald-200 cursor-pointer"
+              title={`Actively storing logs in ${logStatus.session_dir}`}
+            >
+              REC: {logStatus.session_id}
+            </button>
+          )}
           <button
             onClick={handleResetLayout}
             className="text-slate-400 hover:text-sky-300 cursor-pointer"

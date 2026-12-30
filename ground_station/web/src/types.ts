@@ -94,6 +94,39 @@ export interface IOStats {
   udp_tx: number;
 }
 
+export interface LogRunSummary {
+  channel: string;
+  run_index: number;
+  script: string;
+  command: string;
+  trigger: string;
+  path: string;
+  rel_path: string;
+  started_at: string;
+  ended_at: string | null;
+  exit_code: number | null;
+  line_count: number;
+  active: boolean;
+  end_reason: string;
+}
+
+export interface LogSessionStatus {
+  enabled: boolean;
+  session_id: string;
+  mode: string;
+  session_dir: string;
+  base_dir: string;
+  started_at: string;
+  total_lines: number;
+  statustext_lines: number;
+  shell_lines: number;
+  shell_commands: number;
+  active_runs: Record<string, LogRunSummary | null>;
+  runs: LogRunSummary[];
+  file_count: number;
+  files: { rel_path: string; size_bytes: number }[];
+}
+
 export interface BridgeSnapshot {
   connected: boolean;
   connection: ConnectionConfig;
@@ -107,6 +140,7 @@ export interface BridgeSnapshot {
   stats: IOStats;
   note: string;
   video: VideoStatus;
+  logs?: LogSessionStatus;
   server_time: number;
 }
 
@@ -236,4 +270,5 @@ export type BridgeEvent =
   | { kind: 'video_scan'; sources: string[] }
   | { kind: 'video_status'; data: VideoStatus }
   | { kind: 'tile_cache_progress'; data: TileCacheJob }
+  | { kind: 'log_status'; data: LogSessionStatus }
   | { kind: 'error' | 'info'; text: string };

@@ -42,6 +42,7 @@ except ImportError:
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common"))
 import remote_cmd_codec as rc  # noqa: E402
+from terminal_logger import TerminalSessionLogger  # noqa: E402
 
 CAM_SERVO_DEFAULT_CH = 9
 CAM_SERVO_MIN_CH = 9   # Restrict to AUX channels (1-8 are usually motors)
@@ -1246,6 +1247,8 @@ class GroundLauncherApp:
         ]
 
         self._build_ui()
+        self._terminal_logger = TerminalSessionLogger(mode="desktop")
+        self._update_logs_label()
         self._refresh_ports()
         self._update_cmd_previews()
         self.root.after(100, self._poll_events)
@@ -1312,6 +1315,20 @@ class GroundLauncherApp:
             foreground="#555555",
         )
         self.mp_hint_lbl.pack(side="right")
+
+        self.open_logs_btn = ttk.Button(
+            link_frame,
+            text="Open Logs",
+            command=self._open_logs_folder,
+        )
+        self.open_logs_btn.pack(side="right", padx=(0, 8))
+
+        self.logs_status_lbl = ttk.Label(
+            link_frame,
+            text="Logs: --",
+            foreground="#1a7f37",
+        )
+        self.logs_status_lbl.pack(side="right", padx=(0, 6))
 
         # --- Mission Planner Telemetry Strip ---
         tlm_frame = ttk.LabelFrame(self.root, text="Telemetry")
@@ -1936,12 +1953,14 @@ class GroundLauncherApp:
         self._shell_hist_idx = len(self._shell_history)
         self.shell_cmd_var.set("")
         self._set_note(f"Sending shell command: {cmd_text[:48]}")
+        self._terminal_logger.record_shell_command(cmd_text)
         self.bridge.send_shell_exec(cmd_text)
 
     def _cancel_shell_cmd(self) -> None:
         if not self.bridge:
             return
         self._set_note("Sending SHELL_CANCEL...")
+        self._terminal_logger.record_system("SHELL", "Dispatched SHELL_CANCEL")
         self.bridge.send_command(rc.CMD_SHELL_CANCEL)
 
     def _shell_history_up(self, _event: Any) -> str:
@@ -2346,7 +2365,7 @@ class GroundLauncherApp:
         script_name = self._current_scout_script()
         scout_spec = rc.get_scout_flag_spec(script_name)
         try:
-            rc.build_flag_args(scout_spec, self._scout_flags)
+            scout_args = rc.build_flag_args(scout_spec, self._scout_flags)
         except ValueError as exc:
             self._set_note(f"[{script_name}] Invalid flag value: {exc}")
             return
@@ -2355,6 +2374,7 @@ class GroundLauncherApp:
         payload_args = dict(self._scout_flags)
         if script_name != rc.DEFAULT_SCOUT_SCRIPT:
             payload_args["script"] = script_name
+        self._terminal_logger.record_script_start("vision", script_name, scout_args)
         self._set_note(f"Sending START_SCOUT ({script_name})...")
         self.bridge.send_command(rc.CMD_START_SCOUT, args_dict=payload_args)
 
@@ -2574,7 +2594,7 @@ class GroundLauncherApp:
         script_name = self._current_mission_script()
         mission_spec = rc.get_mission_flag_spec(script_name)
         try:
-            rc.build_flag_args(mission_spec, self._mission_flags)
+            mission_args = rc.build_flag_args(mission_spec, self._mission_flags)
         except ValueError as exc:
             self._set_note(f"[{script_name}] Invalid flag value: {exc}")
             return
@@ -2588,6 +2608,7 @@ class GroundLauncherApp:
             return
         payload_args = dict(self._mission_flags)
         payload_args["script"] = script_name
+        self._terminal_logger.record_script_start("mission", script_name, mission_args)
         self._set_note(f"Sending START_MISSION ({script_name})...")
         self.bridge.send_command(rc.CMD_START_MISSION, args_dict=payload_args)
 
@@ -2605,12 +2626,78 @@ class GroundLauncherApp:
         else:
             self.mp_hint_lbl.configure(text=f"Mission Planner: UDP -> Port {port_txt}")
 
+    def _on_bridge_event(self, ev: Dict[str, Any]) -> None:
+        """Persist critical terminal streams immediately on the RX thread, then queue for UI."""
+        kind = ev.get("kind")
+        if kind == "log":
+            d = ev["data"]
+            target = d["target"]
+            hint = (
+                self._active_scout_script
+                if target == rc.TARGET_SCOUT
+                else self._active_mission_script
+                if target == rc.TARGET_MISSION
+                else None
+            )
+            self._terminal_logger.record_log_line(target, d["line"], script_hint=hint)
+        elif kind == "statustext":
+            self._terminal_logger.record_statustext(ev["text"])
+        elif kind == "status":
+            st = ev["data"]
+            self._terminal_logger.record_process_status(
+                scout_running=bool(st["scout_running"]),
+                scout_code=st["scout_code"],
+                mission_running=bool(st["mission_running"]),
+                mission_code=st["mission_code"],
+                scout_script_hint=self._active_scout_script,
+                mission_script_hint=self._active_mission_script,
+            )
+        elif kind == "ack":
+            d = ev["data"]
+            cid = int(d.get("cmd_id", 0))
+            self._terminal_logger.record_ack(
+                cid, bool(d.get("ok")), str(d.get("note", "")), rc.CMD_NAMES.get(cid, str(cid))
+            )
+        elif kind == "survivor":
+            d = ev["data"]
+            self._terminal_logger.record_survivor(
+                int(d["id"]), float(d["lat"]), float(d["lon"]), float(d.get("conf", 0.0))
+            )
+        elif kind == "servo_ack":
+            tag = "SERVO OK" if ev.get("ok") else "SERVO ERR"
+            self._terminal_logger.record_system(tag, str(ev.get("note", "")))
+        elif kind == "kml_done":
+            tag = "KML OK" if ev.get("ok") else "KML ERR"
+            self._terminal_logger.record_system(tag, f"{ev.get('filename', '')}: {ev.get('note', '')}")
+        elif kind == "targets_done":
+            tag = "TARGETS OK" if ev.get("ok") else "TARGETS ERR"
+            self._terminal_logger.record_system(tag, str(ev.get("note", "")))
+        elif kind == "error":
+            self._terminal_logger.record_system("ERROR", str(ev.get("text", "")))
+        elif kind == "info":
+            self._terminal_logger.record_system("INFO", str(ev.get("text", "")))
+        self.events.put(ev)
+
+    def _update_logs_label(self) -> None:
+        if hasattr(self, "logs_status_lbl"):
+            self.logs_status_lbl.configure(
+                text=f"Logs: {self._terminal_logger.session_id}"
+            )
+
+    def _open_logs_folder(self) -> None:
+        ok, info = self._terminal_logger.open_session_folder()
+        if ok:
+            self._set_note(f"[Logs] Opened {info}")
+        else:
+            self._set_note(f"[Logs ERR] {info}")
+
     def _toggle_connect(self) -> None:
         if self.bridge is not None:
             self.bridge.stop()
             self.bridge = None
             self.connect_btn.configure(text="Connect")
             self._set_controls_enabled(False)
+            self._terminal_logger.record_connection(False, note="[GROUND] Disconnected")
             self._append_log("[GROUND] Disconnected")
             return
 
@@ -2630,30 +2717,36 @@ class GroundLauncherApp:
             port=port,
             baud=baud,
             mp_udp_port=mp_port,
-            on_event=self.events.put,
+            on_event=self._on_bridge_event,
             udp_mode=udp_mode,
         )
         try:
             bridge.start()
         except Exception as exc:
-            self._append_log(f"[GROUND] Failed to open {port}: {exc}")
+            msg = f"[GROUND] Failed to open {port}: {exc}"
+            self._terminal_logger.record_system("ERROR", msg)
+            self._append_log(msg)
             return
 
         self.bridge = bridge
         self.connect_btn.configure(text="Disconnect")
         self._set_controls_enabled(True)
         if udp_mode == SerialMavlinkBridge.UDP_MODE_HOST:
-            self._append_log(
-                f"[GROUND] Connected {port} @ {baud} | Hosting UDP :{mp_port} (MP -> UDPCI 127.0.0.1:{mp_port})"
-            )
+            note = f"[GROUND] Connected {port} @ {baud} | Hosting UDP :{mp_port} (MP -> UDPCI 127.0.0.1:{mp_port})"
         else:
-            self._append_log(
-                f"[GROUND] Connected {port} @ {baud} (forwarding to UDP 127.0.0.1:{mp_port})"
-            )
+            note = f"[GROUND] Connected {port} @ {baud} (forwarding to UDP 127.0.0.1:{mp_port})"
+        self._terminal_logger.record_connection(
+            True, port=port, baud=baud, mp_udp_port=mp_port, udp_mode=udp_mode, note=note
+        )
+        self._append_log(note)
 
     def _send_cmd(self, cmd_id: int) -> None:
         if not self.bridge:
             return
+        if cmd_id == rc.CMD_STOP_SCOUT:
+            self._terminal_logger.record_script_stop_requested("vision")
+        elif cmd_id == rc.CMD_STOP_MISSION:
+            self._terminal_logger.record_script_stop_requested("mission")
         self._set_note(f"Sending {rc.CMD_NAMES.get(cmd_id, cmd_id)}...")
         self.bridge.send_command(cmd_id)
 
@@ -3028,6 +3121,8 @@ class GroundLauncherApp:
         self._close_video_popout()
         if self.bridge is not None:
             self.bridge.stop()
+            self._terminal_logger.record_connection(False, note="[GROUND] Disconnected on exit")
+        self._terminal_logger.close()
         self.root.destroy()
 
 

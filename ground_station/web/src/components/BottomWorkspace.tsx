@@ -12,8 +12,9 @@ import {
   Upload,
   Square,
   Play,
+  FolderOpen,
 } from 'lucide-react';
-import type { SurvivorEntry } from '../types';
+import type { LogSessionStatus, SurvivorEntry } from '../types';
 import { missionLogTitle, visionLogTitle } from '../utils/format';
 import { SplitHandle } from './SplitHandle';
 
@@ -31,6 +32,8 @@ interface BottomWorkspaceProps {
   survivors: SurvivorEntry[];
   connected: boolean;
   uploadingTargets: boolean;
+  logStatus: LogSessionStatus | null;
+  onOpenLogsFolder: () => void;
   onClearScoutLogs: () => void;
   onClearMissionLogs: () => void;
   onClearMessages: () => void;
@@ -62,6 +65,8 @@ export function BottomWorkspace({
   survivors,
   connected,
   uploadingTargets,
+  logStatus,
+  onOpenLogsFolder,
   onClearScoutLogs,
   onClearMissionLogs,
   onClearMessages,
@@ -170,8 +175,8 @@ export function BottomWorkspace({
           {tabBtn('shell', 'Pi Shell', <ChevronRight className="w-3 h-3" />)}
         </div>
 
-        {tab === 'consoles' && (
-          <div className="flex items-center gap-1 pr-1.5">
+        <div className="flex items-center gap-1 pr-1.5">
+          {tab === 'consoles' && (
             <button
               onClick={onRefreshStatus}
               disabled={!connected}
@@ -180,8 +185,26 @@ export function BottomWorkspace({
               <RefreshCw className="w-2.5 h-2.5" />
               Status
             </button>
-          </div>
-        )}
+          )}
+          <button
+            onClick={onOpenLogsFolder}
+            disabled={!logStatus}
+            title={
+              logStatus
+                ? `Active log session: ${logStatus.session_dir}\nClick to open folder (${logStatus.file_count} files)`
+                : 'Log recorder waiting for bridge...'
+            }
+            className="h-6 px-2 rounded text-[10px] bg-[#141c26] border border-slate-700/80 text-emerald-300 hover:border-emerald-500/50 hover:text-emerald-200 disabled:opacity-35 inline-flex items-center gap-1 cursor-pointer"
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                logStatus?.enabled ? 'bg-emerald-400' : 'bg-slate-500'
+              }`}
+            />
+            <FolderOpen className="w-2.5 h-2.5" />
+            Logs
+          </button>
+        </div>
       </div>
 
       {/* Tab Body */}

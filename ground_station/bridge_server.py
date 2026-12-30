@@ -351,6 +351,7 @@ for _p in (COMMON_DIR, PI_SCRIPTS_DIR):
 
 import remote_cmd_codec as rc  # noqa: E402
 import kml_coverage  # noqa: E402
+from terminal_logger import TerminalSessionLogger  # noqa: E402
 
 CAM_SERVO_DEFAULT_CH = 9
 CAM_SERVO_MIN_CH = 9
@@ -1494,6 +1495,11 @@ class GroundBridgeApp:
         self.servo_raw: Dict[int, int] = {}
         self.stats: Dict[str, int] = {"ser_rx": 0, "ser_tx": 0, "udp_rx": 0, "udp_tx": 0}
         self.active_note = ""
+        self._active_scout_script: str = rc.DEFAULT_SCOUT_SCRIPT
+        self._active_mission_script: str = (
+            "scout_sweep.py" if "scout_sweep.py" in rc.MISSION_SCRIPTS else rc.DEFAULT_MISSION_SCRIPT
+        )
+        self.logger = TerminalSessionLogger(mode="web")
         self.video = VideoStreamWorker(lambda: dict(self.telemetry), self.on_event)
         self.tiles = OfflineTileCache(TILE_CACHE_DIR, self.on_event)
 
@@ -1522,6 +1528,7 @@ class GroundBridgeApp:
 
     def on_event(self, ev: Dict[str, Any]) -> None:
         kind = ev.get("kind")
+        log_status_changed = False
         with self._state_lock:
             if kind == "fc_hb":
                 self.last_fc_hb = float(ev["ts"])
@@ -1542,6 +1549,45 @@ class GroundBridgeApp:
                     "known": True,
                 }
                 self.survivor_count_pi = int(st.get("survivor_count", 0))
+                log_status_changed = self.logger.record_process_status(
+                    scout_running=bool(st["scout_running"]),
+                    scout_code=st["scout_code"],
+                    mission_running=bool(st["mission_running"]),
+                    mission_code=st["mission_code"],
+                    scout_script_hint=self._active_scout_script,
+                    mission_script_hint=self._active_mission_script,
+                )
+            elif kind == "log":
+                d = ev["data"]
+                target = d["target"]
+                hint = (
+                    self._active_scout_script
+                    if target == rc.TARGET_SCOUT
+                    else self._active_mission_script
+                    if target == rc.TARGET_MISSION
+                    else None
+                )
+                closed_run = self.logger.record_log_line(target, d["line"], script_hint=hint)
+                if closed_run is not None:
+                    log_status_changed = True
+            elif kind == "statustext":
+                self.logger.record_statustext(str(ev.get("text", "")))
+            elif kind == "ack":
+                d = ev["data"]
+                cid = int(d.get("cmd_id", 0))
+                self.logger.record_ack(
+                    cid, bool(d.get("ok")), str(d.get("note", "")), rc.CMD_NAMES.get(cid, str(cid))
+                )
+                if cid in (rc.CMD_START_SCOUT, rc.CMD_START_MISSION) and not d.get("ok"):
+                    log_status_changed = True
+            elif kind == "survivor":
+                d = ev["data"]
+                self.logger.record_survivor(
+                    int(d["id"]), float(d["lat"]), float(d["lon"]), float(d.get("conf", 0.0))
+                )
+            elif kind == "servo_ack":
+                tag = "SERVO OK" if ev.get("ok") else "SERVO ERR"
+                self.logger.record_system(tag, str(ev.get("note", "")))
             elif kind == "servo_raw":
                 self.servo_raw = {int(k): int(v) for k, v in ev["data"].items()}
             elif kind == "stats":
@@ -1551,11 +1597,21 @@ class GroundBridgeApp:
                     "udp_rx": int(ev["udp_rx"]),
                     "udp_tx": int(ev["udp_tx"]),
                 }
-            elif kind == "kml_done" and ev.get("ok"):
-                self._uploaded_kml_files.add(str(ev["filename"]))
+            elif kind == "kml_done":
+                tag = "KML OK" if ev.get("ok") else "KML ERR"
+                self.logger.record_system(tag, f"{ev.get('filename', '')}: {ev.get('note', '')}")
+                if ev.get("ok"):
+                    self._uploaded_kml_files.add(str(ev["filename"]))
+            elif kind == "targets_done":
+                tag = "TARGETS OK" if ev.get("ok") else "TARGETS ERR"
+                self.logger.record_system(tag, str(ev.get("note", "")))
             elif kind in ("error", "info"):
-                self.active_note = str(ev.get("text", ""))
+                text = str(ev.get("text", ""))
+                self.active_note = text
+                self.logger.record_system("ERROR" if kind == "error" else "INFO", text)
         self.broadcast(ev)
+        if log_status_changed:
+            self.broadcast({"kind": "log_status", "data": self.logger.get_status()})
 
     def snapshot(self) -> Dict[str, Any]:
         with self._state_lock:
@@ -1572,6 +1628,7 @@ class GroundBridgeApp:
                 "stats": dict(self.stats),
                 "note": self.active_note,
                 "video": self.video.get_status(),
+                "logs": self.logger.get_status(),
                 "server_time": time.time(),
             }
 
@@ -1713,11 +1770,21 @@ class GroundBridgeApp:
             if mode == SerialMavlinkBridge.UDP_MODE_HOST
             else f"[GROUND] Connected {port} @ {baud} (forwarding to UDP 127.0.0.1:{mp_udp_port})"
         )
+        self.logger.record_connection(
+            True,
+            port=port,
+            baud=int(baud),
+            mp_udp_port=int(mp_udp_port),
+            udp_mode=mode,
+            note=note,
+        )
         self.on_event({"kind": "connection", "connected": True, "connection": dict(self.connection_cfg)})
         self.on_event({"kind": "info", "text": note})
+        self.broadcast({"kind": "log_status", "data": self.logger.get_status()})
         return {"ok": True, "note": note}
 
     def disconnect(self) -> Dict[str, Any]:
+        was_connected = self.connected or self.bridge is not None
         if self.bridge is not None:
             self.bridge.stop()
             self.bridge = None
@@ -1725,9 +1792,42 @@ class GroundBridgeApp:
             self.connected = False
             self.last_fc_hb = 0.0
             self.last_pi_hb = 0.0
+        if was_connected:
+            self.logger.record_connection(False, note="[GROUND] Disconnected")
+            self.broadcast({"kind": "log_status", "data": self.logger.get_status()})
         self.on_event({"kind": "connection", "connected": False, "connection": dict(self.connection_cfg)})
         self.on_event({"kind": "info", "text": "[GROUND] Disconnected"})
         return {"ok": True}
+
+    def record_dispatched_command(self, cmd_id: int, args_dict: Optional[Dict[str, Any]]) -> None:
+        if cmd_id == rc.CMD_START_SCOUT:
+            script_name = rc.DEFAULT_SCOUT_SCRIPT
+            if isinstance(args_dict, dict) and args_dict.get("script"):
+                script_name = str(args_dict["script"]).strip()
+            self._active_scout_script = script_name
+            try:
+                args_list = rc.build_flag_args(rc.get_scout_flag_spec(script_name), args_dict or {})
+            except Exception:
+                args_list = []
+            self.logger.record_script_start("vision", script_name, args_list)
+            self.broadcast({"kind": "log_status", "data": self.logger.get_status()})
+        elif cmd_id == rc.CMD_START_MISSION:
+            script_name = self._active_mission_script
+            if isinstance(args_dict, dict) and args_dict.get("script"):
+                script_name = str(args_dict["script"]).strip()
+            self._active_mission_script = script_name
+            try:
+                args_list = rc.build_flag_args(rc.get_mission_flag_spec(script_name), args_dict or {})
+            except Exception:
+                args_list = []
+            self.logger.record_script_start("mission", script_name, args_list)
+            self.broadcast({"kind": "log_status", "data": self.logger.get_status()})
+        elif cmd_id == rc.CMD_STOP_SCOUT:
+            self.logger.record_script_stop_requested("vision")
+        elif cmd_id == rc.CMD_STOP_MISSION:
+            self.logger.record_script_stop_requested("mission")
+        elif cmd_id == rc.CMD_SHELL_CANCEL:
+            self.logger.record_system("SHELL", "Dispatched SHELL_CANCEL")
 
     def preview_kml(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         kml_name = str(payload.get("kml", "")).strip()
@@ -1945,6 +2045,28 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/state":
             self._send_json(200, APP.snapshot())
             return
+        if path == "/api/logs/status":
+            self._send_json(200, APP.logger.get_status())
+            return
+        if path == "/api/logs/file":
+            qs = urllib.parse.parse_qs(parsed.query)
+            rel_path = qs.get("path", [""])[0]
+            full_path = APP.logger.resolve_safe_log_path(rel_path)
+            if not full_path:
+                self._send_json(404, {"ok": False, "error": "Log file not found"})
+                return
+            try:
+                with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+                self._send_json(200, {
+                    "ok": True,
+                    "rel_path": rel_path,
+                    "size_bytes": os.path.getsize(full_path),
+                    "content": content,
+                })
+            except OSError as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
         if path == "/api/video/stream":
             self._handle_mjpeg_stream()
             return
@@ -2057,6 +2179,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 args_dict = body.get("args_dict")
                 flags = int(body.get("flags", 0))
                 arg_text = str(body.get("arg_text", ""))
+                APP.record_dispatched_command(cmd_id, args_dict)
                 APP.bridge.send_command(cmd_id, args_dict=args_dict, flags=flags, arg_text=arg_text)
                 self._send_json(200, {"ok": True})
                 return
@@ -2067,8 +2190,17 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     return
                 cmd_text = str(body.get("cmd", "")).strip()
                 if cmd_text:
+                    APP.logger.record_shell_command(cmd_text)
                     APP.bridge.send_shell_exec(cmd_text)
                 self._send_json(200, {"ok": True})
+                return
+
+            if path == "/api/logs/open_folder":
+                ok, info = APP.logger.open_session_folder()
+                if not ok:
+                    self._send_json(500, {"ok": False, "error": info})
+                    return
+                self._send_json(200, {"ok": True, "path": info})
                 return
 
             if path == "/api/servo":
@@ -2238,6 +2370,7 @@ def main() -> None:
 
     print(f"[SARX Bridge] HTTP API : http://{args.host}:{args.port}")
     print(f"[SARX Bridge] WebSocket: ws://{args.host}:{args.ws_port}")
+    print(f"[SARX Bridge] Logs Dir : {APP.logger.session_dir}")
     if os.path.isdir(STATIC_DIST_DIR):
         print(f"[SARX Bridge] Serving UI: http://{args.host}:{args.port}/")
 
@@ -2248,6 +2381,7 @@ def main() -> None:
     finally:
         APP.video.stop()
         APP.disconnect()
+        APP.logger.close()
         httpd.shutdown()
 
 
