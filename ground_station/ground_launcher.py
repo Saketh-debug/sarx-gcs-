@@ -40,6 +40,39 @@ except ImportError:
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common"))
 import remote_cmd_codec as rc  # noqa: E402
 
+CAM_SERVO_DEFAULT_CH = 9
+CAM_SERVO_MIN_CH = 9   # Restrict to AUX channels (1-8 are usually motors)
+CAM_SERVO_MAX_CH = 16
+CAM_SERVO_PWM_0DEG = 900
+CAM_SERVO_PWM_90DEG = 1880
+CAM_SERVO_PRESETS: list[Tuple[str, float]] = [
+    ("-90° (Nadir)", -90.0),
+    ("-45° (Oblique)", -45.0),
+    ("0° (Horizon)", 0.0),
+]
+
+_MAV_RESULT_NAMES = {
+    mavlink2.MAV_RESULT_ACCEPTED: "ACCEPTED",
+    mavlink2.MAV_RESULT_TEMPORARILY_REJECTED: "TEMP_REJECTED",
+    mavlink2.MAV_RESULT_DENIED: "DENIED",
+    mavlink2.MAV_RESULT_UNSUPPORTED: "UNSUPPORTED",
+    mavlink2.MAV_RESULT_FAILED: "FAILED",
+    mavlink2.MAV_RESULT_IN_PROGRESS: "IN_PROGRESS",
+}
+
+
+def _camera_angle_to_pwm(angle_deg: float) -> int:
+    """Map camera tilt angle to servo PWM: 0° -> 900 us, ±90° -> 1880 us.
+
+    Accepts both project pitch convention (-90..0) and downward tilt magnitude (0..90).
+    """
+    if not math.isfinite(angle_deg) or not (-90.0 <= angle_deg <= 90.0):
+        raise ValueError("Angle must be between -90° and 90°")
+    pwm = CAM_SERVO_PWM_0DEG + (abs(angle_deg) / 90.0) * (
+        CAM_SERVO_PWM_90DEG - CAM_SERVO_PWM_0DEG
+    )
+    return int(round(pwm))
+
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Great-circle distance in meters between two lat/lon points."""
@@ -142,6 +175,11 @@ class SerialMavlinkBridge:
         self._fc_sysid: Optional[int] = None
         self._seq = 0
         self._pending_acks: Dict[int, Dict[str, Any]] = {}
+        self._servo_ack_lock = threading.Lock()
+        self._pending_servo_ack: Optional[Dict[str, Any]] = None
+        self._servo_cmd_lock = threading.Lock()
+        self._servo_raw: Dict[int, int] = {}
+        self._last_servo_raw_emit = 0.0
         self._rx_parse_queue: "queue.Queue[bytes]" = queue.Queue(maxsize=512)
         self._ser_rx_bytes = 0
         self._ser_tx_bytes = 0
@@ -384,6 +422,37 @@ class SerialMavlinkBridge:
             self._on_event({"kind": "tlm", "data": dict(self._tlm)})
             return
 
+        if mtype == "COMMAND_ACK":
+            if int(msg.command) == mavlink2.MAV_CMD_DO_SET_SERVO:
+                with self._servo_ack_lock:
+                    waiter = self._pending_servo_ack
+                    if waiter is not None:
+                        waiter["result"] = int(msg.result)
+                        waiter["ev"].set()
+            return
+
+        if mtype == "SERVO_OUTPUT_RAW":
+            port = int(getattr(msg, "port", 0))
+            changed = False
+            if port == 0:
+                for ch in range(9, 17):
+                    val = getattr(msg, f"servo{ch}_raw", None)
+                    if val is not None and self._servo_raw.get(ch) != int(val):
+                        self._servo_raw[ch] = int(val)
+                        changed = True
+            elif port == 1:
+                for idx in range(1, 9):
+                    ch = idx + 8
+                    val = getattr(msg, f"servo{idx}_raw", None)
+                    if val is not None and self._servo_raw.get(ch) != int(val):
+                        self._servo_raw[ch] = int(val)
+                        changed = True
+            now_m = time.monotonic()
+            if changed or (self._servo_raw and now_m - self._last_servo_raw_emit >= 1.0):
+                self._last_servo_raw_emit = now_m
+                self._on_event({"kind": "servo_raw", "data": dict(self._servo_raw)})
+            return
+
         if mtype == "STATUSTEXT":
             raw_text = msg.text
             if isinstance(raw_text, bytes):
@@ -593,6 +662,126 @@ class SerialMavlinkBridge:
             )
             if not ok:
                 self._on_event({"kind": "error", "text": note})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def set_servo(
+        self,
+        channel: int,
+        pwm: int,
+        label: str = "",
+        retries: int = 3,
+        timeout: float = 0.8,
+    ) -> None:
+        """Send MAV_CMD_DO_SET_SERVO directly to the Pixhawk in a background thread."""
+
+        def _worker() -> None:
+            if not (CAM_SERVO_MIN_CH <= channel <= CAM_SERVO_MAX_CH):
+                self._on_event({
+                    "kind": "servo_ack",
+                    "ok": False,
+                    "channel": channel,
+                    "pwm": pwm,
+                    "raw": None,
+                    "label": label,
+                    "note": f"Channel {channel} blocked (use AUX {CAM_SERVO_MIN_CH}-{CAM_SERVO_MAX_CH})",
+                })
+                return
+            if not (500 <= pwm <= 2500):
+                self._on_event({
+                    "kind": "servo_ack",
+                    "ok": False,
+                    "channel": channel,
+                    "pwm": pwm,
+                    "raw": None,
+                    "label": label,
+                    "note": f"PWM {pwm} out of safe range (500-2500 us)",
+                })
+                return
+
+            with self._servo_cmd_lock:
+                target_sys = self._fc_sysid or 1
+                ack_res: Optional[int] = None
+                for attempt in range(retries):
+                    if not self._running:
+                        self._on_event({
+                            "kind": "servo_ack",
+                            "ok": False,
+                            "channel": channel,
+                            "pwm": pwm,
+                            "raw": None,
+                            "label": label,
+                            "note": "Disconnected",
+                        })
+                        return
+
+                    ev = threading.Event()
+                    waiter: Dict[str, Any] = {"ev": ev, "result": None}
+                    with self._servo_ack_lock:
+                        self._pending_servo_ack = waiter
+
+                    try:
+                        pkt = self._mav_tx.command_long_encode(
+                            target_sys,
+                            rc.COMP_AUTOPILOT,
+                            mavlink2.MAV_CMD_DO_SET_SERVO,
+                            attempt,
+                            float(channel),
+                            float(pwm),
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                        ).pack(self._mav_tx)
+                        self._write_serial(pkt)
+                        if ev.wait(timeout=timeout):
+                            ack_res = waiter.get("result")
+                            break
+                    finally:
+                        with self._servo_ack_lock:
+                            if self._pending_servo_ack is waiter:
+                                self._pending_servo_ack = None
+
+                if ack_res is None:
+                    self._on_event({
+                        "kind": "servo_ack",
+                        "ok": False,
+                        "channel": channel,
+                        "pwm": pwm,
+                        "raw": self._servo_raw.get(channel),
+                        "label": label,
+                        "note": f"No ACK from Pixhawk for ch{channel} -> {pwm} us",
+                    })
+                    return
+
+                ok = ack_res in (
+                    mavlink2.MAV_RESULT_ACCEPTED,
+                    mavlink2.MAV_RESULT_IN_PROGRESS,
+                )
+                if ok:
+                    time.sleep(0.15)
+                raw = self._servo_raw.get(channel)
+                res_name = _MAV_RESULT_NAMES.get(ack_res, f"RESULT_{ack_res}")
+                if ok:
+                    raw_txt = f" (RAW {raw} us)" if raw is not None else ""
+                    if raw is not None and abs(raw - pwm) > 15:
+                        note = f"ch{channel} -> {pwm} us {raw_txt} [clamped/mismatch]"
+                        ok = False
+                    else:
+                        note = f"OK: ch{channel} -> {pwm} us{raw_txt}"
+                else:
+                    note = f"ch{channel} -> {pwm} us failed ({res_name})"
+
+                self._on_event({
+                    "kind": "servo_ack",
+                    "ok": ok,
+                    "channel": channel,
+                    "pwm": pwm,
+                    "raw": raw,
+                    "label": label,
+                    "note": note,
+                })
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -939,6 +1128,7 @@ class GroundLauncherApp:
         self._scanning_cams = False
         self._shell_history: list[str] = []
         self._shell_hist_idx = 0
+        self._servo_raw: Dict[int, int] = {}
 
         # Active flag dicts: only keys present here are emitted (unset flags are omitted)
         self._scout_flags: Dict[str, Any] = {
@@ -1243,6 +1433,72 @@ class GroundLauncherApp:
             command=lambda: self._clear_widget(self.shell_log_text),
         ).pack(side="left")
 
+        # --- Camera Servo Angle panel (direct MAV_CMD_DO_SET_SERVO) ---
+        cam_frame = ttk.LabelFrame(
+            right_pane, text="Camera Servo Angle (MAV_CMD_DO_SET_SERVO)"
+        )
+        cam_frame.pack(fill="x", padx=(6, 0), pady=(0, 6))
+
+        cam_row1 = ttk.Frame(cam_frame)
+        cam_row1.pack(fill="x", padx=6, pady=(6, 2))
+
+        ttk.Label(cam_row1, text="Preset:").pack(side="left")
+        self.cam_preset_var = tk.StringVar(value=CAM_SERVO_PRESETS[0][0])
+        self.cam_preset_combo = ttk.Combobox(
+            cam_row1,
+            textvariable=self.cam_preset_var,
+            values=[label for label, _deg in CAM_SERVO_PRESETS],
+            width=14,
+            state="readonly",
+        )
+        self.cam_preset_combo.pack(side="left", padx=(4, 8))
+        self.cam_preset_combo.bind(
+            "<<ComboboxSelected>>", lambda _e: self._on_cam_preset_selected()
+        )
+
+        ttk.Label(cam_row1, text="Angle:").pack(side="left")
+        self.cam_angle_var = tk.StringVar(value="-90")
+        self.cam_angle_entry = ttk.Entry(cam_row1, textvariable=self.cam_angle_var, width=6)
+        self.cam_angle_entry.pack(side="left", padx=(3, 1))
+        self.cam_angle_entry.bind("<Return>", lambda _e: self._send_camera_angle())
+        ttk.Label(cam_row1, text="°").pack(side="left", padx=(0, 6))
+
+        self.cam_pwm_preview_lbl = ttk.Label(
+            cam_row1, text="→ 1880 µs", font=("Consolas", 9, "bold"), foreground="#1a7f37", width=11
+        )
+        self.cam_pwm_preview_lbl.pack(side="left", padx=(0, 6))
+        self.cam_angle_var.trace_add("write", lambda *_: self._update_cam_pwm_preview())
+
+        self.cam_set_btn = ttk.Button(
+            cam_row1, text="Set Angle", command=self._send_camera_angle
+        )
+        self.cam_set_btn.pack(side="right")
+
+        cam_row2 = ttk.Frame(cam_frame)
+        cam_row2.pack(fill="x", padx=6, pady=(2, 6))
+
+        ttk.Label(cam_row2, text="Ch (AUX):").pack(side="left")
+        self.cam_servo_ch_var = tk.StringVar(value=str(CAM_SERVO_DEFAULT_CH))
+        self.cam_servo_ch_spin = ttk.Spinbox(
+            cam_row2,
+            from_=CAM_SERVO_MIN_CH,
+            to=CAM_SERVO_MAX_CH,
+            textvariable=self.cam_servo_ch_var,
+            width=3,
+        )
+        self.cam_servo_ch_spin.pack(side="left", padx=(3, 10))
+        self.cam_servo_ch_var.trace_add("write", lambda *_: self._refresh_cam_servo_raw())
+
+        self.cam_servo_raw_lbl = ttk.Label(
+            cam_row2, text="RAW: --", font=("Consolas", 9), foreground="#555555"
+        )
+        self.cam_servo_raw_lbl.pack(side="left")
+
+        self.cam_servo_status_lbl = ttk.Label(
+            cam_row2, text="Disconnected", foreground="#555555"
+        )
+        self.cam_servo_status_lbl.pack(side="right")
+
         # --- Live Video Preview panel (5.8 GHz FPV / USB Capture) ---
         video_frame = ttk.LabelFrame(right_pane, text="Live Video Telemetry (5.8 GHz FPV / USB Capture)")
         video_frame.pack(fill="both", expand=True, padx=(6, 0))
@@ -1345,8 +1601,71 @@ class GroundLauncherApp:
             self.upload_kml_btn,
             self.shell_run_btn,
             self.shell_stop_btn,
+            self.cam_set_btn,
         ):
             btn.configure(state=state)
+        if not enabled and hasattr(self, "cam_servo_status_lbl"):
+            self.cam_servo_status_lbl.configure(text="Disconnected", foreground="#555555")
+        elif enabled and hasattr(self, "cam_servo_status_lbl"):
+            self.cam_servo_status_lbl.configure(text="Ready", foreground="#555555")
+
+    def _on_cam_preset_selected(self) -> None:
+        selected = self.cam_preset_var.get()
+        for label, deg in CAM_SERVO_PRESETS:
+            if label == selected:
+                self.cam_angle_var.set(f"{deg:g}")
+                break
+
+    def _update_cam_pwm_preview(self) -> None:
+        if not hasattr(self, "cam_pwm_preview_lbl"):
+            return
+        try:
+            angle = float(self.cam_angle_var.get().strip())
+            pwm = _camera_angle_to_pwm(angle)
+            self.cam_pwm_preview_lbl.configure(text=f"→ {pwm} µs", foreground="#1a7f37")
+        except ValueError:
+            self.cam_pwm_preview_lbl.configure(text="→ invalid", foreground="#cf222e")
+
+    def _refresh_cam_servo_raw(self) -> None:
+        if not hasattr(self, "cam_servo_raw_lbl"):
+            return
+        try:
+            ch = int(self.cam_servo_ch_var.get().strip())
+        except ValueError:
+            self.cam_servo_raw_lbl.configure(text="RAW: --")
+            return
+        raw = self._servo_raw.get(ch)
+        if raw is None or raw == 0:
+            self.cam_servo_raw_lbl.configure(text="RAW: --")
+        else:
+            self.cam_servo_raw_lbl.configure(text=f"RAW: {raw} µs")
+
+    def _send_camera_angle(self) -> None:
+        if not self.bridge:
+            return
+        try:
+            ch = int(self.cam_servo_ch_var.get().strip())
+        except ValueError:
+            self.cam_servo_status_lbl.configure(text="Invalid channel", foreground="#cf222e")
+            return
+        if not (CAM_SERVO_MIN_CH <= ch <= CAM_SERVO_MAX_CH):
+            self.cam_servo_status_lbl.configure(
+                text=f"Use AUX ch {CAM_SERVO_MIN_CH}-{CAM_SERVO_MAX_CH}", foreground="#cf222e"
+            )
+            return
+        try:
+            angle = float(self.cam_angle_var.get().strip())
+            pwm = _camera_angle_to_pwm(angle)
+        except ValueError as exc:
+            self.cam_servo_status_lbl.configure(text=str(exc), foreground="#cf222e")
+            return
+
+        label = f"{angle:g}°"
+        self.cam_servo_status_lbl.configure(
+            text=f"Sending ch{ch} → {pwm} µs ({label})...", foreground="#9a6700"
+        )
+        self._set_note(f"[Cam Servo] Sending DO_SET_SERVO ch{ch} -> {pwm} us ({label})")
+        self.bridge.set_servo(ch, pwm, label=label)
 
     def _run_shell_cmd(self) -> None:
         if not self.bridge:
@@ -1655,6 +1974,20 @@ class GroundLauncherApp:
                     )
             elif kind == "statustext":
                 self._append_widget(self.msg_text, ev["text"], top=True)
+            elif kind == "servo_raw":
+                self._servo_raw = dict(ev["data"])
+                self._refresh_cam_servo_raw()
+            elif kind == "servo_ack":
+                ok = bool(ev.get("ok"))
+                note = str(ev.get("note", ""))
+                self.cam_servo_status_lbl.configure(
+                    text=note,
+                    foreground="#1a7f37" if ok else "#cf222e",
+                )
+                self._set_note(f"[Cam Servo] {note}")
+                if ev.get("raw") is not None:
+                    self._servo_raw[int(ev["channel"])] = int(ev["raw"])
+                    self._refresh_cam_servo_raw()
             elif kind == "status":
                 st = ev["data"]
                 s_txt = "RUNNING" if st["scout_running"] else (

@@ -169,6 +169,14 @@ class PiScoutPipeline:
         self.output_dir = self.base_output_dir
         self.live_json_path = ""
         self.live_csv_path = ""
+        self.staged_targets_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "..",
+                "pi_scripts",
+                "staged_targets.json",
+            )
+        )
         self.video_out_path = ""
         self.raw_video_out_path = ""
         self._last_export_time = 0.0
@@ -757,7 +765,7 @@ class PiScoutPipeline:
                 signal.signal(signal.SIGINT, prev_sigint)
 
     def _export_live_survivors(self, survivors: List[SurvivorTarget]):
-        """Exports real-time JSON and CSV for delivery drones & ground control station."""
+        """Exports real-time JSON, CSV, and staged_targets.json for delivery drones & GCS."""
         data = [
             {
                 "survivor_id": s.survivor_id,
@@ -796,6 +804,23 @@ class PiScoutPipeline:
                     s.using_defaults,
                 ])
         os.replace(temp_csv, self.live_csv_path)
+
+        # Save staged_targets.json in the format expected by payload_delivery.py
+        if self.staged_targets_path:
+            os.makedirs(os.path.dirname(self.staged_targets_path), exist_ok=True)
+            staged_targets = [
+                {
+                    "id": s.survivor_id,
+                    "lat": round(s.latitude, 7),
+                    "lon": round(s.longitude, 7),
+                }
+                for s in sorted(survivors, key=lambda s: s.survivor_id)
+            ]
+            temp_staged = self.staged_targets_path + ".tmp"
+            with open(temp_staged, "w", encoding="utf-8") as f:
+                json.dump({"targets": staged_targets}, f, indent=2)
+                f.write("\n")
+            os.replace(temp_staged, self.staged_targets_path)
 
     def _annotate_frame(self, frame, detections, confirmed_geotags, telem, timestamp, survivor_count):
         h, w = frame.shape[:2]
@@ -899,6 +924,7 @@ class PiScoutPipeline:
         _safe_print(f"[+] Target files written to folder: {self.output_dir}")
         _safe_print(f"    - JSON:  {self.live_json_path}")
         _safe_print(f"    - CSV:   {self.live_csv_path}")
+        _safe_print(f"    - Staged targets: {self.staged_targets_path}")
         if self.save_video:
             _safe_print(f"    - Video: {self.video_out_path}")
         _safe_print("=" * 78 + "\n")
