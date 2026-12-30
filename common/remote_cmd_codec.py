@@ -505,7 +505,7 @@ PERSON_SERVO_MISSION_FLAG_SPEC = [
 
 SCOUT_SWEEP_FLAG_SPEC = [
     ("--kml", "str", True, "cricket_ground.kml", "Ordered WP or boundary KML file"),
-    ("--alt", "float", True, "20.0", "Survey altitude (m)"),
+    ("--alt", "float", True, "10.0", "Survey altitude (m)"),
     ("--delay", "int", True, "10", "Countdown timer before launch (s)"),
     ("--vision-port", "int", True, "14560", "Vision runner UDP control port"),
     ("--speed", "float", False, "0.0", "Survey groundspeed (m/s, 0=WPNAV default)"),
@@ -521,7 +521,13 @@ SCOUT_SWEEP_FLAG_SPEC = [
     ("--raw-waypoints", "bool", False, "1", "Force treating KML points as raw ordered WPs"),
     ("--use-kml-alt", "bool", False, "1", "Honor positive KML waypoint altitudes"),
     ("--sweep-spacing", "float", False, "0.0", "(Grid) Sweep line spacing (m, 0=auto from alt/FOV)"),
-    ("--hfov", "float", False, "", "(Grid) Camera HFOV (deg); empty = camera calibration"),
+    ("--hfov", "float", False, "", "(Grid) Camera HFOV (deg); empty = scout_config.yaml"),
+    ("--tilt", "float", False, "", "(Grid) Camera mount pitch (deg); empty = scout_config.yaml"),
+    ("--min-grazing-angle", "float", False, "", "(Grid) Min ray grazing angle (deg); empty = scout_config.yaml"),
+    ("--max-range", "float", False, "", "(Grid) Max usable ground range (m); empty = scout_config.yaml"),
+    ("--spacing-mode", "str", False, "balanced", "(Grid) Auto spacing mode: balanced or conservative"),
+    ("--center-circle-ratio", "float", False, "", "(Grid) Active circle ratio (0.15..1.0) when center-only"),
+    ("--no-end-caps", "bool", False, "1", "(Grid) Disable inside end-cap passes"),
     ("--overlap", "float", False, "0.30", "(Grid) Swath overlap fraction (0..0.75)"),
     ("--sweep-angle", "str", False, "auto", "(Grid) Sweep heading deg or 'auto'"),
     ("--wp-spacing", "float", False, "0.0", "(Grid) Intermediate WP spacing along legs (m)"),

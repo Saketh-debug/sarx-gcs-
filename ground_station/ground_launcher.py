@@ -3,8 +3,10 @@
 
 Opens the Ground ESP32 (DroneBridge) USB COM port once, forwards all MAVLink
 traffic to Mission Planner on UDP 127.0.0.1:14550, and provides a 2-button GUI
-to start/stop pi_scout_runner.py and saketh.py on the Raspberry Pi while
-streaming their live console output back over MAVLink 2 TUNNEL frames.
+to start/stop pi_scout_runner.py (vision) on the left and scout_sweep.py or
+mission scripts (saketh*.py / payload_delivery.py) on the right on the
+Raspberry Pi while streaming their live console output back over MAVLink 2
+TUNNEL frames.
 """
 
 from __future__ import annotations
@@ -487,6 +489,14 @@ class SerialMavlinkBridge:
                         entry["ack"] = ack
                         entry["ev"].set()
                     self._on_event({"kind": "ack", "data": ack})
+            elif ftype == rc.MSG_SURVIVOR:
+                surv = rc.parse_survivor(body, flags=frame["flags"])
+                if surv:
+                    ack_pkt = self._pack_tunnel(
+                        rc.make_survivor_ack(surv["id"], seq=self._next_seq())
+                    )
+                    self._write_serial(ack_pkt)
+                    self._on_event({"kind": "survivor", "data": surv})
 
     def _next_seq(self) -> int:
         self._seq = (self._seq + 1) & 0xFF
@@ -1131,6 +1141,14 @@ class GroundLauncherApp:
         self._servo_raw: Dict[int, int] = {}
 
         # Active flag dicts: only keys present here are emitted (unset flags are omitted)
+        self._syncing_quick_vars = False
+        self._seen_survivor_ids: set[int] = set()
+        self._initial_mission_script = (
+            "scout_sweep.py"
+            if "scout_sweep.py" in rc.MISSION_SCRIPTS
+            else rc.DEFAULT_MISSION_SCRIPT
+        )
+        self._active_mission_script: str = self._initial_mission_script
         self._scout_flags: Dict[str, Any] = {
             flag: val for flag, _k, en, val, _h in rc.SCOUT_FLAG_SPEC if en and val != ""
         }
@@ -1143,7 +1161,7 @@ class GroundLauncherApp:
             for script in rc.MISSION_SCRIPTS
         }
         self._mission_flags: Dict[str, Any] = self._mission_flags_by_script[
-            rc.DEFAULT_MISSION_SCRIPT
+            self._initial_mission_script
         ]
 
         self._build_ui()
@@ -1253,6 +1271,18 @@ class GroundLauncherApp:
             scout_top, text="Edit Flags...", command=self._edit_scout_flags
         ).pack(side="right")
 
+        scout_opts = ttk.Frame(scout_card)
+        scout_opts.pack(fill="x", padx=10, pady=(2, 4))
+        self.scout_standby_var = tk.BooleanVar(
+            value=bool(self._scout_flags.get("--standby", False))
+        )
+        ttk.Checkbutton(
+            scout_opts,
+            text="Standby until takeoff (--standby)",
+            variable=self.scout_standby_var,
+            command=self._on_quick_scout_change,
+        ).pack(side="left")
+
         self.scout_preview_lbl = ttk.Label(
             scout_card, text="", font=("Consolas", 8), foreground="#555555", wraplength=500
         )
@@ -1269,11 +1299,12 @@ class GroundLauncherApp:
         )
         self.stop_scout_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
 
-        # Card 2: Mission (saketh*.py)
-        mission_card = ttk.LabelFrame(
+        # Card 2: Scout Sweep / Mission (scout_sweep.py / saketh*.py / payload_delivery.py)
+        self.mission_card = ttk.LabelFrame(
             ctrl_frame,
-            text="2. Mission (saketh.py / saketh_detect_land.py / saketh_servo.py / saketh_person_servo.py)",
+            text=self._mission_card_title(self._initial_mission_script),
         )
+        mission_card = self.mission_card
         mission_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
 
         mission_top = ttk.Frame(mission_card)
@@ -1287,7 +1318,7 @@ class GroundLauncherApp:
         script_frame = ttk.Frame(mission_top)
         script_frame.pack(side="right", padx=(0, 8))
         ttk.Label(script_frame, text="Script:").pack(side="left", padx=(0, 4))
-        self.mission_script_var = tk.StringVar(value=rc.DEFAULT_MISSION_SCRIPT)
+        self.mission_script_var = tk.StringVar(value=self._initial_mission_script)
         self.mission_script_combo = ttk.Combobox(
             script_frame,
             textvariable=self.mission_script_var,
@@ -1300,7 +1331,7 @@ class GroundLauncherApp:
             "<<ComboboxSelected>>", lambda _e: self._on_mission_script_changed()
         )
 
-        # Quick Mission Controls: --kml, Upload KML, --delay, --dry-run
+        # Quick Mission Controls: --kml, Upload KML, --alt, --delay, --dry-run
         mission_opts = ttk.Frame(mission_card)
         mission_opts.pack(fill="x", padx=10, pady=(2, 4))
 
@@ -1311,7 +1342,7 @@ class GroundLauncherApp:
         self.kml_combo = ttk.Combobox(
             mission_opts,
             textvariable=self.kml_var,
-            width=24,
+            width=22,
             postcommand=self._refresh_kml_files,
         )
         self.kml_combo.pack(side="left", padx=(3, 4))
@@ -1322,6 +1353,11 @@ class GroundLauncherApp:
             mission_opts, text="Upload KML...", command=self._browse_and_upload_kml
         )
         self.upload_kml_btn.pack(side="left", padx=(0, 8))
+
+        ttk.Label(mission_opts, text="Alt (m):").pack(side="left")
+        self.alt_var = tk.StringVar(value=str(self._mission_flags.get("--alt", "")))
+        self.alt_var.trace_add("write", lambda *_: self._on_quick_mission_change())
+        ttk.Entry(mission_opts, textvariable=self.alt_var, width=5).pack(side="left", padx=(3, 8))
 
         ttk.Label(mission_opts, text="Delay (s):").pack(side="left")
         self.delay_var = tk.StringVar(value=str(self._mission_flags.get("--delay", "")))
@@ -1343,12 +1379,13 @@ class GroundLauncherApp:
 
         mission_btns = ttk.Frame(mission_card)
         mission_btns.pack(fill="x", padx=10, pady=(0, 6))
+        start_lbl, stop_lbl = self._mission_button_labels(self._initial_mission_script)
         self.start_mission_btn = ttk.Button(
-            mission_btns, text="Start Mission", command=self._start_mission
+            mission_btns, text=start_lbl, command=self._start_mission
         )
         self.start_mission_btn.pack(side="left", expand=True, fill="x", padx=(0, 4))
         self.stop_mission_btn = ttk.Button(
-            mission_btns, text="Stop Mission", command=lambda: self._send_cmd(rc.CMD_STOP_MISSION)
+            mission_btns, text=stop_lbl, command=lambda: self._send_cmd(rc.CMD_STOP_MISSION)
         )
         self.stop_mission_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
 
@@ -1380,10 +1417,11 @@ class GroundLauncherApp:
             command=lambda: self._clear_widget(self.scout_log_text),
         ).pack(anchor="e", padx=6, pady=(0, 4))
 
-        mission_log_frame = ttk.LabelFrame(
+        self.mission_log_frame = ttk.LabelFrame(
             terms_frame,
-            text="Mission Output (saketh.py / saketh_detect_land.py / saketh_servo.py / saketh_person_servo.py)",
+            text=self._mission_log_title(self._initial_mission_script),
         )
+        mission_log_frame = self.mission_log_frame
         mission_log_frame.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
         self.mission_log_text = scrolledtext.ScrolledText(
             mission_log_frame, wrap="word", font=("Consolas", 9), height=12,
@@ -1716,9 +1754,41 @@ class GroundLauncherApp:
             self.shell_cmd_entry.icursor("end")
         return "break"
 
+    @staticmethod
+    def _mission_card_title(script_name: str) -> str:
+        if script_name == "scout_sweep.py":
+            return "2. Scout Sweep (scout_sweep.py)"
+        if script_name == "payload_delivery.py":
+            return "2. Payload Delivery (payload_delivery.py)"
+        return f"2. Mission ({script_name})"
+
+    @staticmethod
+    def _mission_log_title(script_name: str) -> str:
+        if script_name == "scout_sweep.py":
+            return "Scout Sweep Output (scout_sweep.py)"
+        if script_name == "payload_delivery.py":
+            return "Payload Delivery Output (payload_delivery.py)"
+        return f"Mission Output ({script_name})"
+
+    @staticmethod
+    def _mission_button_labels(script_name: str) -> Tuple[str, str]:
+        if script_name == "scout_sweep.py":
+            return "Start Scout Sweep", "Stop Scout Sweep"
+        if script_name == "payload_delivery.py":
+            return "Start Delivery", "Stop Delivery"
+        return "Start Mission", "Stop Mission"
+
+    def _on_quick_scout_change(self) -> None:
+        if self.scout_standby_var.get():
+            self._scout_flags["--standby"] = True
+        else:
+            self._scout_flags.pop("--standby", None)
+        self._update_cmd_previews()
+
     def _edit_scout_flags(self) -> None:
         def _apply(new_flags: Dict[str, Any]) -> None:
             self._scout_flags = new_flags
+            self.scout_standby_var.set(bool(new_flags.get("--standby", False)))
             self._update_cmd_previews()
 
         FlagEditorDialog(
@@ -1732,35 +1802,60 @@ class GroundLauncherApp:
     def _current_mission_script(self) -> str:
         return self.mission_script_var.get().strip() or rc.DEFAULT_MISSION_SCRIPT
 
+    def _sync_mission_chrome(self, script_name: str) -> None:
+        if hasattr(self, "mission_card"):
+            self.mission_card.configure(text=self._mission_card_title(script_name))
+        if hasattr(self, "mission_log_frame"):
+            self.mission_log_frame.configure(text=self._mission_log_title(script_name))
+        start_lbl, stop_lbl = self._mission_button_labels(script_name)
+        if hasattr(self, "start_mission_btn"):
+            self.start_mission_btn.configure(text=start_lbl)
+        if hasattr(self, "stop_mission_btn"):
+            self.stop_mission_btn.configure(text=stop_lbl)
+
     def _on_mission_script_changed(self) -> None:
+        prev_script = self._active_mission_script
+        prev_flags = {item[0] for item in rc.get_mission_flag_spec(prev_script)}
         script_name = self._current_mission_script()
+        spec = rc.get_mission_flag_spec(script_name)
+        spec_flags = {item[0] for item in spec}
         target_flags = self._mission_flags_by_script.setdefault(
             script_name,
-            {
-                flag: val
-                for flag, _k, en, val, _h in rc.get_mission_flag_spec(script_name)
-                if en and val != ""
-            },
+            {flag: val for flag, _k, en, val, _h in spec if en and val != ""},
         )
-        # Preserve quick-control selections across script switches
-        kml = self.kml_var.get().strip()
-        if kml:
-            target_flags["--kml"] = kml
-        else:
-            target_flags.pop("--kml", None)
+        # Preserve KML / delay / dry-run only when both scripts support them,
+        # while keeping each script's own --alt default/override.
+        if "--kml" in prev_flags and "--kml" in spec_flags:
+            kml = self.kml_var.get().strip()
+            if kml:
+                target_flags["--kml"] = kml
+            else:
+                target_flags.pop("--kml", None)
 
-        delay = self.delay_var.get().strip()
-        if delay:
-            target_flags["--delay"] = delay
-        else:
-            target_flags.pop("--delay", None)
+        if "--delay" in prev_flags and "--delay" in spec_flags:
+            delay = self.delay_var.get().strip()
+            if delay:
+                target_flags["--delay"] = delay
+            else:
+                target_flags.pop("--delay", None)
 
-        if self.dry_run_var.get():
-            target_flags["--dry-run"] = True
-        else:
-            target_flags.pop("--dry-run", None)
+        if "--dry-run" in prev_flags and "--dry-run" in spec_flags:
+            if self.dry_run_var.get():
+                target_flags["--dry-run"] = True
+            else:
+                target_flags.pop("--dry-run", None)
 
+        self._active_mission_script = script_name
         self._mission_flags = target_flags
+        self._syncing_quick_vars = True
+        try:
+            self.kml_var.set(str(target_flags.get("--kml", "")))
+            self.alt_var.set(str(target_flags.get("--alt", "")))
+            self.delay_var.set(str(target_flags.get("--delay", "")))
+            self.dry_run_var.set(bool(target_flags.get("--dry-run", False)))
+        finally:
+            self._syncing_quick_vars = False
+        self._sync_mission_chrome(script_name)
         self._update_cmd_previews()
 
     def _edit_mission_flags(self) -> None:
@@ -1770,38 +1865,56 @@ class GroundLauncherApp:
         def _apply(new_flags: Dict[str, Any]) -> None:
             self._mission_flags_by_script[script_name] = new_flags
             self._mission_flags = new_flags
-            self.kml_var.set(str(new_flags.get("--kml", "")))
-            self.delay_var.set(str(new_flags.get("--delay", "")))
-            self.dry_run_var.set(bool(new_flags.get("--dry-run", False)))
+            self._syncing_quick_vars = True
+            try:
+                self.kml_var.set(str(new_flags.get("--kml", "")))
+                self.alt_var.set(str(new_flags.get("--alt", "")))
+                self.delay_var.set(str(new_flags.get("--delay", "")))
+                self.dry_run_var.set(bool(new_flags.get("--dry-run", False)))
+            finally:
+                self._syncing_quick_vars = False
             self._update_cmd_previews()
 
         FlagEditorDialog(
             self.root,
-            f"Mission Flags ({script_name})",
+            f"Flags ({script_name})",
             spec,
             self._mission_flags,
             _apply,
         )
 
     def _on_quick_mission_change(self) -> None:
-        if not hasattr(self, "mission_preview_lbl"):
+        if self._syncing_quick_vars or not hasattr(self, "mission_preview_lbl"):
             return
-        kml = self.kml_var.get().strip()
-        if kml:
-            self._mission_flags["--kml"] = kml
-        else:
-            self._mission_flags.pop("--kml", None)
+        script_name = self._current_mission_script()
+        spec_flags = {item[0] for item in rc.get_mission_flag_spec(script_name)}
 
-        delay = self.delay_var.get().strip()
-        if delay:
-            self._mission_flags["--delay"] = delay
-        else:
-            self._mission_flags.pop("--delay", None)
+        if "--kml" in spec_flags:
+            kml = self.kml_var.get().strip()
+            if kml:
+                self._mission_flags["--kml"] = kml
+            else:
+                self._mission_flags.pop("--kml", None)
 
-        if self.dry_run_var.get():
-            self._mission_flags["--dry-run"] = True
-        else:
-            self._mission_flags.pop("--dry-run", None)
+        if "--alt" in spec_flags:
+            alt = self.alt_var.get().strip()
+            if alt:
+                self._mission_flags["--alt"] = alt
+            else:
+                self._mission_flags.pop("--alt", None)
+
+        if "--delay" in spec_flags:
+            delay = self.delay_var.get().strip()
+            if delay:
+                self._mission_flags["--delay"] = delay
+            else:
+                self._mission_flags.pop("--delay", None)
+
+        if "--dry-run" in spec_flags:
+            if self.dry_run_var.get():
+                self._mission_flags["--dry-run"] = True
+            else:
+                self._mission_flags.pop("--dry-run", None)
 
         self._update_cmd_previews()
 
@@ -1874,6 +1987,7 @@ class GroundLauncherApp:
         except ValueError as exc:
             self._set_note(f"[Vision] Invalid flag value: {exc}")
             return
+        self._seen_survivor_ids.clear()
         self._set_note("Sending START_SCOUT...")
         self.bridge.send_command(rc.CMD_START_SCOUT, args_dict=dict(self._scout_flags))
 
@@ -1885,10 +1999,11 @@ class GroundLauncherApp:
         try:
             rc.build_flag_args(mission_spec, self._mission_flags)
         except ValueError as exc:
-            self._set_note(f"[Mission] Invalid flag value: {exc}")
+            self._set_note(f"[{script_name}] Invalid flag value: {exc}")
             return
-        if "--kml" not in self._mission_flags:
-            self._set_note("[Mission] --kml is required before starting mission.")
+        spec_flags = {item[0] for item in mission_spec}
+        if "--kml" in spec_flags and "--kml" not in self._mission_flags:
+            self._set_note(f"[{script_name}] --kml is required before starting.")
             return
         payload_args = dict(self._mission_flags)
         payload_args["script"] = script_name
@@ -2053,6 +2168,16 @@ class GroundLauncherApp:
                 else:
                     target_widget = self.mission_log_text
                 self._append_widget(target_widget, d["line"])
+            elif kind == "survivor":
+                d = ev["data"]
+                sid = int(d["id"])
+                if sid not in self._seen_survivor_ids:
+                    self._seen_survivor_ids.add(sid)
+                    self._append_widget(
+                        self.scout_log_text,
+                        f"[SURVIVOR #{sid:02d}] lat={d['lat']:.7f}, lon={d['lon']:.7f} "
+                        f"(conf={d.get('conf', 0.0):.2f})",
+                    )
             elif kind == "ack":
                 d = ev["data"]
                 tag = "OK" if d["ok"] else "ERR"

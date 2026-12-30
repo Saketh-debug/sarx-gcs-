@@ -64,17 +64,18 @@ camera:
   #  -30.0 = 30° tilted down below horizon (standard scout angle)
   #  -45.0 = 45° oblique
   #  -90.0 = nadir (pointing straight down)
-  mount_pitch_deg: -90.0
+  mount_pitch_deg: -45.0
   mount_roll_deg: 0.0
   mount_yaw_deg: 0.0
   
   # Lens Horizontal Field of View (HFOV) in degrees (used when calibration_file is null)
   # Standard Raspberry Pi Camera v2 (IMX219) is 62.2°; wide-angle IMX219 lens is ~108.3° full-sensor, ~94.4° in cropped 1280x720 mode
-  hfov_deg: 62.65
+  hfov_deg: 54.95
 
   # Optional YAML calibration file containing K (3x3 camera matrix) and D (distortion coeffs)
-  # Calibrated at 1280x720 (HFOV ~62.65 deg, VFOV ~37.76 deg).
-  calibration_file: "camera_calibration.yaml"
+  # Set to null so camera.hfov_deg (54.95°) is used consistently by both vision and sweep planning.
+  # camera_calibration.yaml on disk describes a 62.65° lens.
+  calibration_file: null
   
 
   # IMX219 exposure / shutter speed settings (reduces motion blur on moving drone)
@@ -129,6 +130,7 @@ geotagging:
   min_grazing_angle_by_tilt:
     -90: 45.0
     -60: 25.0
+    -45: 25.0
     -30: 25.0      
   
   #Δd≈ h⋅Δθ / sin^2(θg) 

@@ -38,6 +38,7 @@ if SCRIPT_DIR not in sys.path:
 from kml_coverage import (  # noqa: E402
     default_hfov_deg,
     generate_coverage_plan,
+    load_camera_settings,
     parse_kml_boundary_with_kind,
 )
 from saketh_servo import (  # noqa: E402
@@ -183,34 +184,64 @@ def _load_sweep_waypoints(
     )
 
     if use_planner:
+        cam_cfg = load_camera_settings()
         sweep_angle: Optional[float] = None
         if str(args.sweep_angle).strip().lower() not in ("", "auto"):
             sweep_angle = float(args.sweep_angle)
-        hfov, hfov_source = args.hfov, "--hfov"
-        if hfov is None and args.sweep_spacing <= 0:
-            hfov, hfov_source = default_hfov_deg()
+        hfov_src = "--hfov" if args.hfov is not None else cam_cfg.source
+        tilt_src = "--tilt" if args.tilt is not None else cam_cfg.source
+        grz_src = (
+            "--min-grazing-angle"
+            if args.min_grazing_angle is not None
+            else cam_cfg.source
+        )
+        eff_center_ratio = float(args.center_circle_ratio)
+        if eff_center_ratio <= 0.0:
+            eff_center_ratio = (
+                cam_cfg.center_circle_ratio if cam_cfg.center_only else 1.0
+            )
         plan = generate_coverage_plan(
             kml_path=args.kml,
             alt_m=args.alt,
             spacing_m=args.sweep_spacing,
-            hfov_deg=hfov,
+            hfov_deg=args.hfov,
             overlap=args.overlap,
             sweep_angle_deg=sweep_angle,
             wp_spacing_m=args.wp_spacing,
             start_latlon=launch_pt,
             edge_margin_m=args.edge_margin,
+            center_circle_ratio=eff_center_ratio,
+            mount_pitch_deg=args.tilt,
+            min_grazing_angle_deg=args.min_grazing_angle,
+            max_usable_range_m=args.max_range,
+            spacing_mode=args.spacing_mode,
+            speed_mps=args.speed if args.speed > 0.0 else None,
+            fps=args.vision_fps,
+            min_det=args.min_det,
+            end_caps=args.end_caps,
+            camera_settings=cam_cfg,
         )
         wps = [
             Waypoint(lat=lat, lon=lon, alt=args.alt)
             for lat, lon in plan.waypoints_latlon
         ]
+        fp = plan.footprint
         summary = (
-            f"Generated coverage grid ({plan.strip_count} strips, "
-            f"area={plan.area_m2:.1f} m^2, spacing={plan.spacing_m:.2f} m, "
-            f"angle={plan.sweep_angle_deg:.1f} deg, dist={plan.total_distance_m:.1f} m)"
+            f"Generated coverage grid ({plan.strip_count} strips + "
+            f"{plan.end_cap_count} end-caps, area={plan.area_m2:.1f} m^2, "
+            f"spacing={plan.spacing_m:.2f} m [{plan.spacing_mode}], "
+            f"~{plan.min_frames_in_view:.1f}f/pt, angle={plan.sweep_angle_deg:.1f} deg, "
+            f"dist={plan.total_distance_m:.1f} m, "
+            f"inside={'YES' if plan.all_waypoints_inside else 'NO'})"
         )
-        if args.sweep_spacing <= 0:
-            summary += f" HFOV {hfov:.2f} deg ({hfov_source})"
+        if fp is not None:
+            summary += (
+                f"\n                 Camera: HFOV={fp.hfov_deg:.2f} deg ({hfov_src}), "
+                f"tilt={fp.mount_pitch_deg:.1f} deg ({tilt_src}), "
+                f"min_grazing={fp.min_grazing_angle_deg:.1f} deg ({grz_src}), "
+                f"ahead={fp.d_near_m:.1f}..{fp.d_far_m:.1f}m, "
+                f"width={fp.width_near_m:.1f}/{fp.width_mid_m:.1f}/{fp.width_far_m:.1f}m"
+            )
         return wps, summary
 
     wps = parse_kml(args.kml, args.alt, use_kml_alt=args.use_kml_alt)
@@ -841,7 +872,55 @@ def parse_args() -> argparse.Namespace:
         "--hfov",
         type=float,
         default=None,
-        help="(With --plan-grid) Camera HFOV in degrees (default: from the camera calibration)",
+        help="(With --plan-grid) Camera HFOV in degrees (default: from scout_config.yaml)",
+    )
+    p.add_argument(
+        "--tilt",
+        type=float,
+        default=None,
+        help="(With --plan-grid) Camera mount pitch in degrees, e.g. -45 (default: from scout_config.yaml)",
+    )
+    p.add_argument(
+        "--min-grazing-angle",
+        type=float,
+        default=None,
+        help="(With --plan-grid) Min ray grazing angle in degrees (default: from scout_config.yaml)",
+    )
+    p.add_argument(
+        "--max-range",
+        type=float,
+        default=None,
+        help="(With --plan-grid) Max usable ground range in meters (default: from scout_config.yaml)",
+    )
+    p.add_argument(
+        "--spacing-mode",
+        choices=("balanced", "conservative"),
+        default="balanced",
+        help="(With --plan-grid) Auto spacing mode for oblique tilts (default: balanced)",
+    )
+    p.add_argument(
+        "--center-circle-ratio",
+        type=float,
+        default=0.0,
+        help="(With --plan-grid) Active center circle ratio 0.15..1.0 (0 = auto from config center_only)",
+    )
+    p.add_argument(
+        "--vision-fps",
+        type=float,
+        default=None,
+        help="(With --plan-grid) Expected vision FPS for min-frames check (default: from scout_config.yaml)",
+    )
+    p.add_argument(
+        "--min-det",
+        type=int,
+        default=None,
+        help="(With --plan-grid) Min confirmation detections for spacing check (default: from scout_config.yaml)",
+    )
+    p.add_argument(
+        "--end-caps",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="(With --plan-grid) Add strictly-inside end-cap passes for forward-tilted cameras",
     )
     p.add_argument(
         "--overlap",
