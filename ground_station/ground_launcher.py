@@ -11,6 +11,7 @@ TUNNEL frames.
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import os
@@ -21,7 +22,7 @@ import threading
 import time
 import tkinter as tk
 import zlib
-from tkinter import filedialog, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 import serial
@@ -549,6 +550,7 @@ class SerialMavlinkBridge:
         cmd_id: int,
         args_dict: Optional[Dict[str, Any]] = None,
         flags: int = 0,
+        arg_text: str = "",
     ) -> None:
         """Send a TUNNEL command (with optional JSON CLI args) in the background."""
 
@@ -557,7 +559,7 @@ class SerialMavlinkBridge:
             if args_dict is None:
                 seq = self._next_seq()
                 ok, note = self._send_tunnel_and_wait(
-                    rc.make_cmd_ex(cmd_id, seq, flags=flags), seq, label
+                    rc.make_cmd_ex(cmd_id, seq, flags=flags, arg_text=arg_text), seq, label
                 )
                 if not ok:
                     self._on_event({"kind": "error", "text": note})
@@ -845,6 +847,70 @@ class SerialMavlinkBridge:
                 })
 
             self._on_event({"kind": "kml_done", "ok": True, "note": note, "filename": filename})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def upload_targets(self, targets: list[Dict[str, Any]]) -> None:
+        """Compress and upload target survivors JSON to pi_scripts/staged_targets.json."""
+
+        def _worker() -> None:
+            ids = [int(t["id"]) for t in targets]
+            raw = json.dumps({"targets": targets}, separators=(",", ":")).encode("utf-8")
+            crc = zlib.crc32(raw) & 0xFFFFFFFF
+            compressed = zlib.compress(raw, level=9)
+            chunks = [
+                compressed[i : i + rc.MAX_BODY_SIZE]
+                for i in range(0, len(compressed), rc.MAX_BODY_SIZE)
+            ] or [b""]
+
+            self._on_event({
+                "kind": "info",
+                "text": f"Uploading {len(targets)} target(s) ({len(chunks)} chunks)...",
+            })
+            meta_seq = self._next_seq()
+            ok, note = self._send_tunnel_and_wait(
+                rc.make_targets_meta(len(chunks), crc, seq=meta_seq),
+                meta_seq,
+                f"TARGETS_META ({len(targets)})",
+                retries=4,
+                timeout=0.9,
+            )
+            if not ok:
+                self._on_event({
+                    "kind": "targets_done",
+                    "ok": False,
+                    "note": note,
+                    "count": len(targets),
+                    "ids": ids,
+                })
+                return
+
+            for idx, chunk in enumerate(chunks):
+                c_seq = self._next_seq()
+                ok, note = self._send_tunnel_and_wait(
+                    rc.make_targets_chunk(idx, chunk, seq=c_seq),
+                    c_seq,
+                    f"TARGETS {idx + 1}/{len(chunks)}",
+                    retries=4,
+                    timeout=0.9,
+                )
+                if not ok:
+                    self._on_event({
+                        "kind": "targets_done",
+                        "ok": False,
+                        "note": note,
+                        "count": len(targets),
+                        "ids": ids,
+                    })
+                    return
+
+            self._on_event({
+                "kind": "targets_done",
+                "ok": True,
+                "note": note,
+                "count": len(targets),
+                "ids": ids,
+            })
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1142,16 +1208,31 @@ class GroundLauncherApp:
 
         # Active flag dicts: only keys present here are emitted (unset flags are omitted)
         self._syncing_quick_vars = False
+        self._syncing_scout_quick_vars = False
         self._seen_survivor_ids: set[int] = set()
+        self._survivors: Dict[int, Dict[str, Any]] = {}
+        self._pi_survivor_ids: set[int] = set()
+        self._dismissed_survivor_ids: set[int] = set()
+        self._last_sync_req: float = 0.0
+        self._initial_scout_script: str = rc.DEFAULT_SCOUT_SCRIPT
+        self._active_scout_script: str = self._initial_scout_script
+        self._scout_flags_by_script: Dict[str, Dict[str, Any]] = {
+            script: {
+                flag: val
+                for flag, _k, en, val, _h in rc.get_scout_flag_spec(script)
+                if en and val != ""
+            }
+            for script in rc.SCOUT_SCRIPTS
+        }
+        self._scout_flags: Dict[str, Any] = self._scout_flags_by_script[
+            self._initial_scout_script
+        ]
         self._initial_mission_script = (
             "scout_sweep.py"
             if "scout_sweep.py" in rc.MISSION_SCRIPTS
             else rc.DEFAULT_MISSION_SCRIPT
         )
         self._active_mission_script: str = self._initial_mission_script
-        self._scout_flags: Dict[str, Any] = {
-            flag: val for flag, _k, en, val, _h in rc.SCOUT_FLAG_SPEC if en and val != ""
-        }
         self._mission_flags_by_script: Dict[str, Dict[str, Any]] = {
             script: {
                 flag: val
@@ -1259,8 +1340,12 @@ class GroundLauncherApp:
         ctrl_frame.columnconfigure(0, weight=1)
         ctrl_frame.columnconfigure(1, weight=1)
 
-        # Card 1: Vision (pi_scout_runner.py)
-        scout_card = ttk.LabelFrame(ctrl_frame, text="1. Vision Detection (pi_scout_runner.py)")
+        # Card 1: Vision (pi_scout_runner.py / pi_scout_pixhawk_direct.py / pi_delivery_vision.py)
+        self.scout_card = ttk.LabelFrame(
+            ctrl_frame,
+            text=self._vision_card_title(self._initial_scout_script),
+        )
+        scout_card = self.scout_card
         scout_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
 
         scout_top = ttk.Frame(scout_card)
@@ -1271,6 +1356,22 @@ class GroundLauncherApp:
             scout_top, text="Edit Flags...", command=self._edit_scout_flags
         ).pack(side="right")
 
+        scout_script_frame = ttk.Frame(scout_top)
+        scout_script_frame.pack(side="right", padx=(0, 8))
+        ttk.Label(scout_script_frame, text="Script:").pack(side="left", padx=(0, 4))
+        self.scout_script_var = tk.StringVar(value=self._initial_scout_script)
+        self.scout_script_combo = ttk.Combobox(
+            scout_script_frame,
+            textvariable=self.scout_script_var,
+            values=list(rc.SCOUT_SCRIPTS),
+            width=25,
+            state="readonly",
+        )
+        self.scout_script_combo.pack(side="left")
+        self.scout_script_combo.bind(
+            "<<ComboboxSelected>>", lambda _e: self._on_scout_script_changed()
+        )
+
         scout_opts = ttk.Frame(scout_card)
         scout_opts.pack(fill="x", padx=10, pady=(2, 4))
         self.scout_standby_var = tk.BooleanVar(
@@ -1278,10 +1379,20 @@ class GroundLauncherApp:
         )
         ttk.Checkbutton(
             scout_opts,
-            text="Standby until takeoff (--standby)",
+            text="Standby (--standby)",
             variable=self.scout_standby_var,
             command=self._on_quick_scout_change,
-        ).pack(side="left")
+        ).pack(side="left", padx=(0, 10))
+
+        ttk.Label(scout_opts, text="FPS:").pack(side="left")
+        self.scout_fps_var = tk.StringVar(value=str(self._scout_flags.get("--fps", "")))
+        self.scout_fps_var.trace_add("write", lambda *_: self._on_quick_scout_change())
+        ttk.Entry(scout_opts, textvariable=self.scout_fps_var, width=5).pack(side="left", padx=(3, 10))
+
+        ttk.Label(scout_opts, text="Conf:").pack(side="left")
+        self.scout_conf_var = tk.StringVar(value=str(self._scout_flags.get("--conf", "")))
+        self.scout_conf_var.trace_add("write", lambda *_: self._on_quick_scout_change())
+        ttk.Entry(scout_opts, textvariable=self.scout_conf_var, width=6).pack(side="left", padx=(3, 0))
 
         self.scout_preview_lbl = ttk.Label(
             scout_card, text="", font=("Consolas", 8), foreground="#555555", wraplength=500
@@ -1290,12 +1401,13 @@ class GroundLauncherApp:
 
         scout_btns = ttk.Frame(scout_card)
         scout_btns.pack(fill="x", padx=10, pady=(0, 6))
+        v_start_lbl, v_stop_lbl = self._vision_button_labels(self._initial_scout_script)
         self.start_scout_btn = ttk.Button(
-            scout_btns, text="Start Vision", command=self._start_scout
+            scout_btns, text=v_start_lbl, command=self._start_scout
         )
         self.start_scout_btn.pack(side="left", expand=True, fill="x", padx=(0, 4))
         self.stop_scout_btn = ttk.Button(
-            scout_btns, text="Stop Vision", command=lambda: self._send_cmd(rc.CMD_STOP_SCOUT)
+            scout_btns, text=v_stop_lbl, command=lambda: self._send_cmd(rc.CMD_STOP_SCOUT)
         )
         self.stop_scout_btn.pack(side="left", expand=True, fill="x", padx=(4, 0))
 
@@ -1332,7 +1444,8 @@ class GroundLauncherApp:
         )
 
         # Quick Mission Controls: --kml, Upload KML, --alt, --delay, --dry-run
-        mission_opts = ttk.Frame(mission_card)
+        self.mission_opts = ttk.Frame(mission_card)
+        mission_opts = self.mission_opts
         mission_opts.pack(fill="x", padx=10, pady=(2, 4))
 
         ttk.Label(mission_opts, text="KML:").pack(side="left")
@@ -1372,6 +1485,46 @@ class GroundLauncherApp:
             command=self._on_quick_mission_change,
         ).pack(side="left")
 
+        # Quick Payload Delivery Controls (shown only when payload_delivery.py is selected)
+        pl_defaults = self._mission_flags_by_script.get("payload_delivery.py", {})
+        self.delivery_opts = ttk.Frame(mission_card)
+
+        ttk.Label(self.delivery_opts, text="Targets:").pack(side="left")
+        self.targets_var = tk.StringVar(value=str(pl_defaults.get("--targets", "")))
+        self.targets_var.trace_add("write", lambda *_: self._on_quick_mission_change())
+        self.targets_combo = ttk.Combobox(
+            self.delivery_opts,
+            textvariable=self.targets_var,
+            width=18,
+            postcommand=self._refresh_target_files,
+        )
+        self.targets_combo.pack(side="left", padx=(3, 6))
+        self.targets_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_quick_mission_change())
+        self._refresh_target_files()
+
+        ttk.Label(self.delivery_opts, text="Alt:").pack(side="left")
+        ttk.Entry(self.delivery_opts, textvariable=self.alt_var, width=4).pack(side="left", padx=(2, 5))
+
+        ttk.Label(self.delivery_opts, text="Drop:").pack(side="left")
+        self.drop_alt_var = tk.StringVar(value=str(pl_defaults.get("--drop-alt", "")))
+        self.drop_alt_var.trace_add("write", lambda *_: self._on_quick_mission_change())
+        ttk.Entry(self.delivery_opts, textvariable=self.drop_alt_var, width=4).pack(side="left", padx=(2, 5))
+
+        ttk.Label(self.delivery_opts, text="Servos:").pack(side="left")
+        self.servos_var = tk.StringVar(value=str(pl_defaults.get("--servo-channels", "")))
+        self.servos_var.trace_add("write", lambda *_: self._on_quick_mission_change())
+        ttk.Entry(self.delivery_opts, textvariable=self.servos_var, width=10).pack(side="left", padx=(2, 5))
+
+        ttk.Label(self.delivery_opts, text="Delay:").pack(side="left")
+        ttk.Entry(self.delivery_opts, textvariable=self.delay_var, width=4).pack(side="left", padx=(2, 5))
+
+        ttk.Checkbutton(
+            self.delivery_opts,
+            text="Dry Run",
+            variable=self.dry_run_var,
+            command=self._on_quick_mission_change,
+        ).pack(side="left")
+
         self.mission_preview_lbl = ttk.Label(
             mission_card, text="", font=("Consolas", 8), foreground="#555555", wraplength=500
         )
@@ -1405,7 +1558,11 @@ class GroundLauncherApp:
         terms_frame.columnconfigure(1, weight=1)
         terms_frame.rowconfigure(0, weight=1)
 
-        scout_log_frame = ttk.LabelFrame(terms_frame, text="Vision Detection Output (pi_scout_runner.py)")
+        self.scout_log_frame = ttk.LabelFrame(
+            terms_frame,
+            text=self._vision_log_title(self._initial_scout_script),
+        )
+        scout_log_frame = self.scout_log_frame
         scout_log_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
         self.scout_log_text = scrolledtext.ScrolledText(
             scout_log_frame, wrap="word", font=("Consolas", 9), height=12,
@@ -1439,9 +1596,59 @@ class GroundLauncherApp:
             command=lambda: self._send_cmd(rc.CMD_GET_STATUS),
         ).pack(side="right", padx=(0, 6))
 
-        # --- Bottom notebook: Messages (STATUSTEXT) & Pi Shell (ESP Telemetry) ---
-        bottom_tabs = ttk.Notebook(left_pane)
+        # --- Bottom notebook: Survivors/Targets, Messages (STATUSTEXT) & Pi Shell ---
+        self.bottom_tabs = ttk.Notebook(left_pane)
+        bottom_tabs = self.bottom_tabs
         bottom_tabs.pack(fill="both", expand=False, pady=(4, 0))
+
+        self.surv_tab = ttk.Frame(bottom_tabs)
+        bottom_tabs.add(self.surv_tab, text="Survivors / Targets (0)")
+        surv_cols = ("id", "lat", "lon", "conf", "time", "send", "status")
+        self.surv_tree = ttk.Treeview(
+            self.surv_tab,
+            columns=surv_cols,
+            show="headings",
+            height=5,
+            selectmode="extended",
+        )
+        for col, (heading, width) in {
+            "id": ("ID", 42),
+            "lat": ("Latitude", 112),
+            "lon": ("Longitude", 112),
+            "conf": ("Conf", 56),
+            "time": ("Time", 76),
+            "send": ("Send", 52),
+            "status": ("Status", 82),
+        }.items():
+            self.surv_tree.heading(col, text=heading)
+            self.surv_tree.column(col, width=width, anchor="center")
+        surv_tree_wrap = ttk.Frame(self.surv_tab)
+        surv_tree_wrap.pack(fill="both", expand=True, padx=6, pady=(6, 2))
+        surv_scroll = ttk.Scrollbar(surv_tree_wrap, orient="vertical", command=self.surv_tree.yview)
+        self.surv_tree.configure(yscrollcommand=surv_scroll.set)
+        self.surv_tree.pack(side="left", fill="both", expand=True)
+        surv_scroll.pack(side="right", fill="y")
+        self.surv_tree.bind("<Double-1>", lambda _e: self._toggle_selected_survivors())
+
+        surv_bar = ttk.Frame(self.surv_tab)
+        surv_bar.pack(fill="x", padx=6, pady=(2, 4))
+        ttk.Button(surv_bar, text="Toggle", width=7, command=self._toggle_selected_survivors).pack(side="left", padx=(0, 3))
+        ttk.Button(surv_bar, text="All", width=4, command=lambda: self._set_all_survivors_send(True)).pack(side="left", padx=(0, 3))
+        ttk.Button(surv_bar, text="None", width=5, command=lambda: self._set_all_survivors_send(False)).pack(side="left", padx=(0, 6))
+        ttk.Button(surv_bar, text="+ Add", width=6, command=self._add_manual_survivor).pack(side="left", padx=(0, 3))
+        ttk.Button(surv_bar, text="Remove", width=7, command=self._remove_selected_survivors).pack(side="left", padx=(0, 3))
+        ttk.Button(surv_bar, text="Clear", width=6, command=self._clear_survivors).pack(side="left", padx=(0, 6))
+
+        self.upload_targets_btn = ttk.Button(
+            surv_bar, text="Send Targets -> Pi", command=self._upload_selected_targets
+        )
+        self.upload_targets_btn.pack(side="right")
+        self.sync_surv_btn = ttk.Button(
+            surv_bar, text="Sync", width=6, command=self._sync_survivors_from_pi
+        )
+        self.sync_surv_btn.pack(side="right", padx=(0, 4))
+        ttk.Button(surv_bar, text="Export", width=6, command=self._export_survivors_csv).pack(side="right", padx=(0, 4))
+        ttk.Button(surv_bar, text="Import", width=6, command=self._import_survivors_file).pack(side="right", padx=(0, 4))
 
         msg_tab = ttk.Frame(bottom_tabs)
         bottom_tabs.add(msg_tab, text="Messages (Pixhawk STATUSTEXT)")
@@ -1646,6 +1853,8 @@ class GroundLauncherApp:
             self.start_mission_btn,
             self.stop_mission_btn,
             self.upload_kml_btn,
+            self.upload_targets_btn,
+            self.sync_surv_btn,
             self.shell_run_btn,
             self.shell_stop_btn,
             self.cam_set_btn,
@@ -1755,6 +1964,28 @@ class GroundLauncherApp:
         return "break"
 
     @staticmethod
+    def _vision_card_title(script_name: str) -> str:
+        if script_name == "pi_delivery_vision.py":
+            return "1. Delivery Vision (pi_delivery_vision.py)"
+        if script_name == "pi_scout_pixhawk_direct.py":
+            return "1. Direct Scout Vision (pi_scout_pixhawk_direct.py)"
+        return f"1. Vision Detection ({script_name})"
+
+    @staticmethod
+    def _vision_log_title(script_name: str) -> str:
+        if script_name == "pi_delivery_vision.py":
+            return "Delivery Vision Output (pi_delivery_vision.py)"
+        if script_name == "pi_scout_pixhawk_direct.py":
+            return "Direct Scout Vision Output (pi_scout_pixhawk_direct.py)"
+        return f"Vision Detection Output ({script_name})"
+
+    @staticmethod
+    def _vision_button_labels(script_name: str) -> Tuple[str, str]:
+        if script_name == "pi_delivery_vision.py":
+            return "Start Delivery Vision", "Stop Delivery Vision"
+        return "Start Vision", "Stop Vision"
+
+    @staticmethod
     def _mission_card_title(script_name: str) -> str:
         if script_name == "scout_sweep.py":
             return "2. Scout Sweep (scout_sweep.py)"
@@ -1778,23 +2009,83 @@ class GroundLauncherApp:
             return "Start Delivery", "Stop Delivery"
         return "Start Mission", "Stop Mission"
 
+    def _current_scout_script(self) -> str:
+        if hasattr(self, "scout_script_var"):
+            return self.scout_script_var.get().strip() or rc.DEFAULT_SCOUT_SCRIPT
+        return rc.DEFAULT_SCOUT_SCRIPT
+
+    def _sync_vision_chrome(self, script_name: str) -> None:
+        if hasattr(self, "scout_card"):
+            self.scout_card.configure(text=self._vision_card_title(script_name))
+        if hasattr(self, "scout_log_frame"):
+            self.scout_log_frame.configure(text=self._vision_log_title(script_name))
+        start_lbl, stop_lbl = self._vision_button_labels(script_name)
+        if hasattr(self, "start_scout_btn"):
+            self.start_scout_btn.configure(text=start_lbl)
+        if hasattr(self, "stop_scout_btn"):
+            self.stop_scout_btn.configure(text=stop_lbl)
+
+    def _sync_scout_quick_vars_from_flags(self, flags: Dict[str, Any]) -> None:
+        self._syncing_scout_quick_vars = True
+        try:
+            self.scout_standby_var.set(bool(flags.get("--standby", False)))
+            if hasattr(self, "scout_fps_var"):
+                self.scout_fps_var.set(str(flags.get("--fps", "")))
+            if hasattr(self, "scout_conf_var"):
+                self.scout_conf_var.set(str(flags.get("--conf", "")))
+        finally:
+            self._syncing_scout_quick_vars = False
+
+    def _on_scout_script_changed(self) -> None:
+        script_name = self._current_scout_script()
+        spec = rc.get_scout_flag_spec(script_name)
+        target_flags = self._scout_flags_by_script.setdefault(
+            script_name,
+            {flag: val for flag, _k, en, val, _h in spec if en and val != ""},
+        )
+        self._active_scout_script = script_name
+        self._scout_flags = target_flags
+        self._sync_scout_quick_vars_from_flags(target_flags)
+        self._sync_vision_chrome(script_name)
+        self._update_cmd_previews()
+
     def _on_quick_scout_change(self) -> None:
-        if self.scout_standby_var.get():
-            self._scout_flags["--standby"] = True
-        else:
-            self._scout_flags.pop("--standby", None)
+        if self._syncing_scout_quick_vars or not hasattr(self, "scout_preview_lbl"):
+            return
+        spec_flags = {item[0] for item in rc.get_scout_flag_spec(self._current_scout_script())}
+        if "--standby" in spec_flags:
+            if self.scout_standby_var.get():
+                self._scout_flags["--standby"] = True
+            else:
+                self._scout_flags.pop("--standby", None)
+        if "--fps" in spec_flags and hasattr(self, "scout_fps_var"):
+            fps = self.scout_fps_var.get().strip()
+            if fps:
+                self._scout_flags["--fps"] = fps
+            else:
+                self._scout_flags.pop("--fps", None)
+        if "--conf" in spec_flags and hasattr(self, "scout_conf_var"):
+            conf = self.scout_conf_var.get().strip()
+            if conf:
+                self._scout_flags["--conf"] = conf
+            else:
+                self._scout_flags.pop("--conf", None)
         self._update_cmd_previews()
 
     def _edit_scout_flags(self) -> None:
+        script_name = self._current_scout_script()
+        spec = rc.get_scout_flag_spec(script_name)
+
         def _apply(new_flags: Dict[str, Any]) -> None:
+            self._scout_flags_by_script[script_name] = new_flags
             self._scout_flags = new_flags
-            self.scout_standby_var.set(bool(new_flags.get("--standby", False)))
+            self._sync_scout_quick_vars_from_flags(new_flags)
             self._update_cmd_previews()
 
         FlagEditorDialog(
             self.root,
-            "Vision Detection Flags (pi_scout_runner.py)",
-            rc.SCOUT_FLAG_SPEC,
+            f"Vision Flags ({script_name})",
+            spec,
             self._scout_flags,
             _apply,
         )
@@ -1812,6 +2103,33 @@ class GroundLauncherApp:
             self.start_mission_btn.configure(text=start_lbl)
         if hasattr(self, "stop_mission_btn"):
             self.stop_mission_btn.configure(text=stop_lbl)
+        if hasattr(self, "mission_opts") and hasattr(self, "delivery_opts"):
+            if script_name == "payload_delivery.py":
+                self.mission_opts.pack_forget()
+                self.delivery_opts.pack(
+                    fill="x", padx=10, pady=(2, 4), before=self.mission_preview_lbl
+                )
+            else:
+                self.delivery_opts.pack_forget()
+                self.mission_opts.pack(
+                    fill="x", padx=10, pady=(2, 4), before=self.mission_preview_lbl
+                )
+
+    def _sync_mission_quick_vars_from_flags(self, flags: Dict[str, Any]) -> None:
+        self._syncing_quick_vars = True
+        try:
+            self.kml_var.set(str(flags.get("--kml", "")))
+            self.alt_var.set(str(flags.get("--alt", "")))
+            self.delay_var.set(str(flags.get("--delay", "")))
+            self.dry_run_var.set(bool(flags.get("--dry-run", False)))
+            if hasattr(self, "targets_var"):
+                self.targets_var.set(str(flags.get("--targets", "")))
+            if hasattr(self, "drop_alt_var"):
+                self.drop_alt_var.set(str(flags.get("--drop-alt", "")))
+            if hasattr(self, "servos_var"):
+                self.servos_var.set(str(flags.get("--servo-channels", "")))
+        finally:
+            self._syncing_quick_vars = False
 
     def _on_mission_script_changed(self) -> None:
         prev_script = self._active_mission_script
@@ -1825,7 +2143,7 @@ class GroundLauncherApp:
         )
         # Preserve KML / delay / dry-run only when both scripts support them,
         # while keeping each script's own --alt default/override.
-        if "--kml" in prev_flags and "--kml" in spec_flags:
+        if "--kml" in prev_flags and "--kml" in spec_flags and prev_script != "payload_delivery.py" and script_name != "payload_delivery.py":
             kml = self.kml_var.get().strip()
             if kml:
                 target_flags["--kml"] = kml
@@ -1847,14 +2165,7 @@ class GroundLauncherApp:
 
         self._active_mission_script = script_name
         self._mission_flags = target_flags
-        self._syncing_quick_vars = True
-        try:
-            self.kml_var.set(str(target_flags.get("--kml", "")))
-            self.alt_var.set(str(target_flags.get("--alt", "")))
-            self.delay_var.set(str(target_flags.get("--delay", "")))
-            self.dry_run_var.set(bool(target_flags.get("--dry-run", False)))
-        finally:
-            self._syncing_quick_vars = False
+        self._sync_mission_quick_vars_from_flags(target_flags)
         self._sync_mission_chrome(script_name)
         self._update_cmd_previews()
 
@@ -1865,14 +2176,7 @@ class GroundLauncherApp:
         def _apply(new_flags: Dict[str, Any]) -> None:
             self._mission_flags_by_script[script_name] = new_flags
             self._mission_flags = new_flags
-            self._syncing_quick_vars = True
-            try:
-                self.kml_var.set(str(new_flags.get("--kml", "")))
-                self.alt_var.set(str(new_flags.get("--alt", "")))
-                self.delay_var.set(str(new_flags.get("--delay", "")))
-                self.dry_run_var.set(bool(new_flags.get("--dry-run", False)))
-            finally:
-                self._syncing_quick_vars = False
+            self._sync_mission_quick_vars_from_flags(new_flags)
             self._update_cmd_previews()
 
         FlagEditorDialog(
@@ -1889,12 +2193,19 @@ class GroundLauncherApp:
         script_name = self._current_mission_script()
         spec_flags = {item[0] for item in rc.get_mission_flag_spec(script_name)}
 
-        if "--kml" in spec_flags:
+        if script_name != "payload_delivery.py" and "--kml" in spec_flags:
             kml = self.kml_var.get().strip()
             if kml:
                 self._mission_flags["--kml"] = kml
             else:
                 self._mission_flags.pop("--kml", None)
+
+        if script_name == "payload_delivery.py" and "--targets" in spec_flags and hasattr(self, "targets_var"):
+            targets = self.targets_var.get().strip()
+            if targets:
+                self._mission_flags["--targets"] = targets
+            else:
+                self._mission_flags.pop("--targets", None)
 
         if "--alt" in spec_flags:
             alt = self.alt_var.get().strip()
@@ -1902,6 +2213,20 @@ class GroundLauncherApp:
                 self._mission_flags["--alt"] = alt
             else:
                 self._mission_flags.pop("--alt", None)
+
+        if "--drop-alt" in spec_flags and hasattr(self, "drop_alt_var"):
+            drop_alt = self.drop_alt_var.get().strip()
+            if drop_alt:
+                self._mission_flags["--drop-alt"] = drop_alt
+            else:
+                self._mission_flags.pop("--drop-alt", None)
+
+        if "--servo-channels" in spec_flags and hasattr(self, "servos_var"):
+            servos = self.servos_var.get().strip()
+            if servos:
+                self._mission_flags["--servo-channels"] = servos
+            else:
+                self._mission_flags.pop("--servo-channels", None)
 
         if "--delay" in spec_flags:
             delay = self.delay_var.get().strip()
@@ -1919,10 +2244,12 @@ class GroundLauncherApp:
         self._update_cmd_previews()
 
     def _update_cmd_previews(self) -> None:
+        scout_script = self._current_scout_script()
+        scout_spec = rc.get_scout_flag_spec(scout_script)
         script_name = self._current_mission_script()
         mission_spec = rc.get_mission_flag_spec(script_name)
         try:
-            scout_args = rc.build_flag_args(rc.SCOUT_FLAG_SPEC, self._scout_flags)
+            scout_args = rc.build_flag_args(scout_spec, self._scout_flags)
         except Exception as exc:
             scout_args = [f"<invalid: {exc}>"]
         try:
@@ -1930,7 +2257,7 @@ class GroundLauncherApp:
         except Exception as exc:
             mission_args = [f"<invalid: {exc}>"]
         self.scout_preview_lbl.configure(
-            text="Cmd: pi_scout_runner.py " + " ".join(scout_args)
+            text=f"Cmd: {scout_script} " + " ".join(scout_args)
         )
         self.mission_preview_lbl.configure(
             text=f"Cmd: {script_name} " + " ".join(mission_args)
@@ -1961,6 +2288,40 @@ class GroundLauncherApp:
             found.setdefault(current.lower(), current)
         return sorted(found.values(), key=str.lower)
 
+    def _discover_target_files(self) -> list[str]:
+        """Collect unique target .json/.kml basenames (prioritizing staged_targets/scout_survivors)."""
+        repo_root = os.path.abspath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        )
+        found: Dict[str, str] = {
+            "staged_targets.json": "staged_targets.json",
+            "scout_survivors.json": "scout_survivors.json",
+        }
+        pi_scripts_dir = os.path.join(repo_root, "pi_scripts")
+        if os.path.isdir(pi_scripts_dir):
+            try:
+                for entry in os.listdir(pi_scripts_dir):
+                    if entry.lower().endswith((".json", ".kml")) and os.path.isfile(
+                        os.path.join(pi_scripts_dir, entry)
+                    ):
+                        found.setdefault(entry.lower(), entry)
+            except OSError:
+                pass
+        current = self.targets_var.get().strip() if hasattr(self, "targets_var") else ""
+        if current:
+            found.setdefault(current.lower(), current)
+        ordered = ["staged_targets.json", "scout_survivors.json"]
+        rest = sorted(
+            (v for k, v in found.items() if k not in ordered),
+            key=str.lower,
+        )
+        return ordered + rest
+
+    def _refresh_target_files(self) -> None:
+        if not hasattr(self, "targets_combo"):
+            return
+        self.targets_combo["values"] = self._discover_target_files()
+
     def _refresh_kml_files(self) -> None:
         if not hasattr(self, "kml_combo"):
             return
@@ -1982,14 +2343,230 @@ class GroundLauncherApp:
     def _start_scout(self) -> None:
         if not self.bridge:
             return
+        script_name = self._current_scout_script()
+        scout_spec = rc.get_scout_flag_spec(script_name)
         try:
-            rc.build_flag_args(rc.SCOUT_FLAG_SPEC, self._scout_flags)
+            rc.build_flag_args(scout_spec, self._scout_flags)
         except ValueError as exc:
-            self._set_note(f"[Vision] Invalid flag value: {exc}")
+            self._set_note(f"[{script_name}] Invalid flag value: {exc}")
             return
+        if script_name != "pi_delivery_vision.py":
+            self._seen_survivor_ids.clear()
+        payload_args = dict(self._scout_flags)
+        if script_name != rc.DEFAULT_SCOUT_SCRIPT:
+            payload_args["script"] = script_name
+        self._set_note(f"Sending START_SCOUT ({script_name})...")
+        self.bridge.send_command(rc.CMD_START_SCOUT, args_dict=payload_args)
+
+    # ------------------------------------------------------------------
+    # Single-Drone Survivors / Targets Table Management
+    # ------------------------------------------------------------------
+    def _upsert_survivor(
+        self,
+        sid: int,
+        lat: float,
+        lon: float,
+        conf: float = 0.0,
+        ts_str: str = "",
+        from_pi: bool = False,
+    ) -> bool:
+        """Add or update a survivor entry. Returns False if ID was dismissed."""
+        if from_pi and sid in self._dismissed_survivor_ids:
+            return False
+        if from_pi:
+            self._pi_survivor_ids.add(sid)
+        existing = self._survivors.get(sid)
+        if existing is None:
+            self._survivors[sid] = {
+                "id": sid,
+                "lat": float(lat),
+                "lon": float(lon),
+                "conf": float(conf),
+                "time": ts_str or time.strftime("%H:%M:%S"),
+                "send": True,
+                "status": "Marked",
+            }
+        else:
+            existing["lat"] = float(lat)
+            existing["lon"] = float(lon)
+            existing["conf"] = max(float(existing.get("conf", 0.0)), float(conf))
+        self._refresh_survivor_tree()
+        return True
+
+    def _refresh_survivor_tree(self) -> None:
+        if not hasattr(self, "surv_tree"):
+            return
+        selected_ids = set(self.surv_tree.selection())
+        self.surv_tree.delete(*self.surv_tree.get_children())
+        for sid in sorted(self._survivors):
+            s = self._survivors[sid]
+            iid = str(sid)
+            self.surv_tree.insert(
+                "",
+                "end",
+                iid=iid,
+                values=(
+                    sid,
+                    f"{s['lat']:.7f}",
+                    f"{s['lon']:.7f}",
+                    f"{s.get('conf', 0.0):.2f}",
+                    s.get("time", ""),
+                    "Yes" if s.get("send", True) else "Skip",
+                    s.get("status", "Marked"),
+                ),
+            )
+            if iid in selected_ids:
+                self.surv_tree.selection_add(iid)
+        if hasattr(self, "bottom_tabs") and hasattr(self, "surv_tab"):
+            self.bottom_tabs.tab(
+                self.surv_tab,
+                text=f"Survivors / Targets ({len(self._survivors)})",
+            )
+
+    def _toggle_selected_survivors(self) -> None:
+        sel = self.surv_tree.selection()
+        if not sel:
+            self._set_note("[Targets] Select one or more rows to toggle.")
+            return
+        for iid in sel:
+            sid = int(iid)
+            if sid in self._survivors:
+                self._survivors[sid]["send"] = not self._survivors[sid].get("send", True)
+        self._refresh_survivor_tree()
+
+    def _set_all_survivors_send(self, send: bool) -> None:
+        for s in self._survivors.values():
+            s["send"] = bool(send)
+        self._refresh_survivor_tree()
+
+    def _add_manual_survivor(self) -> None:
+        raw = simpledialog.askstring(
+            "Add Survivor Coordinate",
+            "Enter coordinate as 'lat,lon' (e.g. 17.519526,78.366561):",
+            parent=self.root,
+        )
+        if not raw:
+            return
+        try:
+            parts = [p.strip() for p in raw.split(",")]
+            if len(parts) != 2:
+                raise ValueError("Expected lat,lon")
+            lat = float(parts[0])
+            lon = float(parts[1])
+        except Exception:
+            messagebox.showerror("Invalid Coordinate", "Format must be: lat,lon", parent=self.root)
+            return
+        next_id = max(self._survivors.keys() | self._dismissed_survivor_ids, default=0) + 1
+        self._upsert_survivor(next_id, lat, lon, conf=1.0, from_pi=False)
+
+    def _remove_selected_survivors(self) -> None:
+        sel = self.surv_tree.selection()
+        if not sel:
+            return
+        for iid in sel:
+            sid = int(iid)
+            self._survivors.pop(sid, None)
+            if sid in self._pi_survivor_ids:
+                self._dismissed_survivor_ids.add(sid)
+        self._refresh_survivor_tree()
+
+    def _clear_survivors(self) -> None:
+        self._survivors.clear()
+        self._pi_survivor_ids.clear()
+        self._dismissed_survivor_ids.clear()
         self._seen_survivor_ids.clear()
-        self._set_note("Sending START_SCOUT...")
-        self.bridge.send_command(rc.CMD_START_SCOUT, args_dict=dict(self._scout_flags))
+        self._refresh_survivor_tree()
+
+    def _sync_survivors_from_pi(self) -> None:
+        if not self.bridge:
+            return
+        self._last_sync_req = time.time()
+        max_id = max(self._pi_survivor_ids | self._dismissed_survivor_ids, default=0)
+        self._set_note(f"Syncing survivors > {max_id} from Pi...")
+        self.bridge.send_command(rc.CMD_SYNC_SURVIVORS, arg_text=str(max_id))
+
+    def _upload_selected_targets(self) -> None:
+        if not self.bridge:
+            return
+        targets = [
+            {"id": sid, "lat": s["lat"], "lon": s["lon"]}
+            for sid, s in sorted(self._survivors.items())
+            if s.get("send", True)
+        ]
+        if not targets:
+            messagebox.showinfo(
+                "No Targets Selected",
+                "No rows in the Survivors / Targets table are marked Send=Yes.\n"
+                "Wait for scout detections, add/import coordinates, or toggle rows on first.",
+                parent=self.root,
+            )
+            return
+        self.upload_targets_btn.configure(state="disabled")
+        self._set_note(f"Uploading {len(targets)} target(s) -> staged_targets.json...")
+        self.bridge.upload_targets(targets)
+
+    def _export_survivors_csv(self) -> None:
+        if not self._survivors:
+            self._set_note("[Targets] No survivors to export.")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.root,
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")],
+            initialfile=time.strftime("survivors_%Y%m%d_%H%M%S.csv"),
+        )
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["id", "lat", "lon", "conf", "time", "send", "status"])
+            for sid in sorted(self._survivors):
+                s = self._survivors[sid]
+                writer.writerow([
+                    sid,
+                    f"{s['lat']:.7f}",
+                    f"{s['lon']:.7f}",
+                    s["conf"],
+                    s["time"],
+                    "1" if s.get("send", True) else "0",
+                    s["status"],
+                ])
+        self._set_note(f"[Targets] Exported {len(self._survivors)} rows -> {os.path.basename(path)}")
+
+    def _import_survivors_file(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            filetypes=[("CSV / JSON files", "*.csv *.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            if path.lower().endswith(".json"):
+                with open(path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                items = raw.get("survivors", raw.get("targets", raw)) if isinstance(raw, dict) else raw
+                if not isinstance(items, list):
+                    raise ValueError("JSON must contain a list or 'survivors'/'targets' array")
+                for idx, it in enumerate(items, 1):
+                    sid = int(it.get("id", it.get("survivor_id", idx)))
+                    lat = float(it.get("lat", it.get("latitude")))
+                    lon = float(it.get("lon", it.get("longitude")))
+                    conf = float(it.get("conf", it.get("confidence", 1.0)))
+                    self._dismissed_survivor_ids.discard(sid)
+                    self._upsert_survivor(sid, lat, lon, conf=conf, from_pi=False)
+            else:
+                with open(path, "r", encoding="utf-8") as f:
+                    reader = csv.DictReader(f)
+                    for idx, row in enumerate(reader, 1):
+                        sid = int(row.get("id", idx))
+                        lat = float(row.get("lat", row.get("latitude")))
+                        lon = float(row.get("lon", row.get("longitude")))
+                        conf = float(row.get("conf", row.get("confidence", 1.0)))
+                        self._dismissed_survivor_ids.discard(sid)
+                        self._upsert_survivor(sid, lat, lon, conf=conf, from_pi=False)
+            self._set_note(f"[Targets] Imported from {os.path.basename(path)}")
+        except Exception as exc:
+            messagebox.showerror("Import Error", str(exc), parent=self.root)
 
     def _start_mission(self) -> None:
         if not self.bridge:
@@ -2002,7 +2579,11 @@ class GroundLauncherApp:
             self._set_note(f"[{script_name}] Invalid flag value: {exc}")
             return
         spec_flags = {item[0] for item in mission_spec}
-        if "--kml" in spec_flags and "--kml" not in self._mission_flags:
+        if script_name == "payload_delivery.py":
+            if "--targets" not in self._mission_flags and "--kml" not in self._mission_flags:
+                self._set_note("[payload_delivery.py] --targets (or --kml) is required before starting.")
+                return
+        elif "--kml" in spec_flags and "--kml" not in self._mission_flags:
             self._set_note(f"[{script_name}] --kml is required before starting.")
             return
         payload_args = dict(self._mission_flags)
@@ -2158,6 +2739,18 @@ class GroundLauncherApp:
                     text=f"Status: {m_txt}",
                     foreground="#1a7f37" if st["mission_running"] else "#cf222e",
                 )
+                # Gap-recovery sync if Pi scout has survivors not yet in our table
+                # (skip during pi_delivery_vision.py and exclude dismissed false positives)
+                if (
+                    self.bridge is not None
+                    and self._current_scout_script() != "pi_delivery_vision.py"
+                ):
+                    remote_sv = int(st.get("survivor_count", 0))
+                    known_pi_sv = len(self._pi_survivor_ids | self._dismissed_survivor_ids)
+                    if remote_sv > known_pi_sv and (time.time() - self._last_sync_req) > 2.5:
+                        self._last_sync_req = time.time()
+                        max_id = max(self._pi_survivor_ids | self._dismissed_survivor_ids, default=0)
+                        self.bridge.send_command(rc.CMD_SYNC_SURVIVORS, arg_text=str(max_id))
             elif kind == "log":
                 d = ev["data"]
                 target = d["target"]
@@ -2171,12 +2764,22 @@ class GroundLauncherApp:
             elif kind == "survivor":
                 d = ev["data"]
                 sid = int(d["id"])
-                if sid not in self._seen_survivor_ids:
+                added = self._upsert_survivor(
+                    sid,
+                    d["lat"],
+                    d["lon"],
+                    conf=d.get("conf", 0.0),
+                    from_pi=True,
+                )
+                if added and sid not in self._seen_survivor_ids:
                     self._seen_survivor_ids.add(sid)
                     self._append_widget(
                         self.scout_log_text,
                         f"[SURVIVOR #{sid:02d}] lat={d['lat']:.7f}, lon={d['lon']:.7f} "
                         f"(conf={d.get('conf', 0.0):.2f})",
+                    )
+                    self._set_note(
+                        f"[Survivor #{sid}] {d['lat']:.6f}, {d['lon']:.6f} -> added to table"
                     )
             elif kind == "ack":
                 d = ev["data"]
@@ -2204,6 +2807,23 @@ class GroundLauncherApp:
                     self._set_note(f"[KML OK] {ev['note']}")
                 else:
                     self._set_note(f"[KML ERR] {ev['note']}")
+            elif kind == "targets_done":
+                self.upload_targets_btn.configure(state="normal" if self.bridge else "disabled")
+                if ev["ok"]:
+                    uploaded_ids = set(ev.get("ids", []))
+                    for sid in uploaded_ids:
+                        if sid in self._survivors:
+                            self._survivors[sid]["status"] = "Uploaded"
+                    self._refresh_survivor_tree()
+                    pl_flags = self._mission_flags_by_script.get("payload_delivery.py")
+                    if pl_flags is not None:
+                        pl_flags["--targets"] = "staged_targets.json"
+                    if self._current_mission_script() == "payload_delivery.py":
+                        self._sync_mission_quick_vars_from_flags(self._mission_flags)
+                        self._update_cmd_previews()
+                    self._set_note(f"[Targets OK] {ev['note']}")
+                else:
+                    self._set_note(f"[Targets ERR] {ev['note']}")
             elif kind == "video_scan":
                 self._scanning_cams = False
                 self.scan_cam_btn.configure(state="normal")

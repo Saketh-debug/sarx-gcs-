@@ -275,7 +275,9 @@ def build_camera_and_raycaster(
         hfov = float(hfov_override) if hfov_override is not None else cfg_hfov
         cam_model = CameraModel(width=width, height=height, hfov_deg=hfov)
 
-    mp = float(cam_cfg.get("mount_pitch_deg", -90.0)) if mount_pitch_deg is None else float(mount_pitch_deg)
+    # Payload delivery defaults to straight-down nadir (-90 deg) rather than
+    # inheriting scout_config.yaml's mount_pitch_deg (typically -45 deg for scouting).
+    mp = -90.0 if mount_pitch_deg is None else float(mount_pitch_deg)
     mr = float(cam_cfg.get("mount_roll_deg", 0.0)) if mount_roll_deg is None else float(mount_roll_deg)
     my = float(cam_cfg.get("mount_yaw_deg", 0.0)) if mount_yaw_deg is None else float(mount_yaw_deg)
     engine = RayCastEngine(
@@ -1720,7 +1722,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--hfov", type=float, default=None, help="Override camera HFOV (deg; disables calibration file)")
     p.add_argument("--calibration-file", default=None, help="Override camera calibration YAML path")
     p.add_argument("--no-calibration", action="store_true", help="Ignore calibration YAML and use pinhole HFOV")
-    p.add_argument("--mount-pitch-deg", type=float, default=None, help="Override camera mount pitch deg (-90=nadir)")
+    p.add_argument("--mount-pitch-deg", type=float, default=-90.0, help="Camera mount pitch deg (default -90=nadir; overrides scout_config.yaml)")
     p.add_argument("--capture-latency", type=float, default=None, help="Camera capture latency in seconds for attitude sync")
     p.add_argument("--head-y-ratio", type=float, default=0.5, help="BBox Y anchor for head (0=top, 0.5=center)")
     p.add_argument("--center-frames", type=int, default=3, help="Valid locked frames required within lock window")
