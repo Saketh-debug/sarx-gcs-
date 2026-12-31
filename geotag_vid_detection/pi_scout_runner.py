@@ -25,13 +25,15 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 import time
 import json
 import csv
+import shutil
 import signal
 import socket
+import subprocess
 import threading
 import traceback
 import argparse
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 import cv2
 import numpy as np
 
@@ -207,6 +209,15 @@ class PiScoutPipeline:
         self.param_logger: Optional[TelemetryParameterLogger] = None
         self.video_writer: Optional[cv2.VideoWriter] = None
         self.raw_video_writer: Optional[cv2.VideoWriter] = None
+
+        # Optional v4l2loopback virtual camera stream (VTX / VNC)
+        vtx = cfg.get("vtx_stream", {})
+        self.vtx_enabled = bool(vtx.get("enabled", False))
+        self.vtx_device = str(vtx.get("device", "/dev/video10")).strip() or "/dev/video10"
+        self.vtx_fps = max(1, int(vtx.get("fps", 30)))
+        self.vtx_draw_overlay = bool(vtx.get("draw_overlay", True))
+        self._vtx_proc: Optional[subprocess.Popen] = None
+        self._vtx_size: Optional[Tuple[int, int]] = None
 
     def _resolve_min_grazing_angle(self, geo: dict) -> float:
         """Selects min_grazing_angle_deg from explicit override, per-tilt map, or scalar default."""
@@ -701,14 +712,25 @@ class PiScoutPipeline:
                         self._export_live_survivors(confirmed_survivors)
                         self._last_export_time = time.monotonic()
 
-                    # 7. Render Visualization / Video Recording
+        # 7. Render Visualization / Video Recording / VTX Virtual Camera
+                    vtx_raw_frame = None
+                    if self.vtx_enabled and not self.vtx_draw_overlay:
+                        vtx_raw_frame = frame.copy() if (self.detecting and (self.save_video or not self.headless)) else frame
+
+                    need_annotate = self.detecting and (
+                        self.save_video
+                        or not self.headless
+                        or (self.vtx_enabled and self.vtx_draw_overlay)
+                    )
                     with self._ctrl_lock:
                         if self.detecting and (self.save_video or not self.headless):
                             if self.raw_video_writer:
                                 self.raw_video_writer.write(frame)
 
+                        if need_annotate:
                             self._annotate_frame(frame, detections, confirmed_in_frame, telem, timestamp, len(confirmed_survivors))
 
+                        if self.detecting and (self.save_video or not self.headless):
                             if self.video_writer:
                                 self.video_writer.write(frame)
 
@@ -720,6 +742,9 @@ class PiScoutPipeline:
                                 except cv2.error as exc:
                                     print(f"[WARN] OpenCV GUI unavailable ({exc}); switching to headless mode.")
                                     self.headless = True
+
+                    if self.vtx_enabled:
+                        self._write_vtx_frame(vtx_raw_frame if vtx_raw_frame is not None else frame)
                 except Exception as exc:
                     print(f"[ERROR] Frame {frame_count} failed ({type(exc).__name__}: {exc})", flush=True)
                     traceback.print_exc()
@@ -855,6 +880,101 @@ class PiScoutPipeline:
             label = f"{sid} ({geotag.latitude:.6f}, {geotag.longitude:.6f})"
             cv2.putText(frame, label, (u - 10, v + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 220, 50), 1)
 
+    def _start_vtx_stream(self, width: int, height: int) -> None:
+        """Start non-fatal ffmpeg rawvideo -> v4l2loopback pipe for VTX / VNC viewing."""
+        if not self.vtx_enabled or self._vtx_proc is not None:
+            return
+        if not os.path.exists(self.vtx_device):
+            _safe_print(f"[WARN] VTX device {self.vtx_device} not found; continuing without virtual camera stream.")
+            self.vtx_enabled = False
+            return
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            _safe_print("[WARN] ffmpeg not found in PATH; continuing without virtual camera stream.")
+            self.vtx_enabled = False
+            return
+        cmd = [
+            ffmpeg_bin,
+            "-loglevel", "warning",
+            "-f", "rawvideo",
+            "-pix_fmt", "bgr24",
+            "-s", f"{width}x{height}",
+            "-r", str(self.vtx_fps),
+            "-i", "-",
+            "-f", "v4l2",
+            "-pix_fmt", "yuv420p",
+            self.vtx_device,
+        ]
+        try:
+            self._vtx_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            self._vtx_size = (width, height)
+            _safe_print(f"[VTX] Streaming {width}x{height} @ {self.vtx_fps} FPS -> {self.vtx_device}")
+        except Exception as exc:
+            _safe_print(f"[WARN] Failed to start VTX ffmpeg pipe ({exc}); continuing without virtual camera stream.")
+            self._vtx_proc = None
+            self.vtx_enabled = False
+
+    def _write_vtx_frame(self, frame: np.ndarray) -> None:
+        """Write one BGR24 frame to the v4l2loopback ffmpeg pipe (non-fatal on error)."""
+        if not self.vtx_enabled or frame is None or frame.size == 0:
+            return
+        fh, fw = frame.shape[:2]
+        if self._vtx_proc is None:
+            self._start_vtx_stream(fw, fh)
+            if self._vtx_proc is None:
+                return
+        if self._vtx_proc.poll() is not None:
+            _safe_print(f"[WARN] VTX ffmpeg exited (code={self._vtx_proc.returncode}); disabling virtual camera stream.")
+            self._stop_vtx_stream()
+            self.vtx_enabled = False
+            return
+        try:
+            out_frame = frame
+            if self._vtx_size is not None and (fw, fh) != self._vtx_size:
+                out_frame = cv2.resize(frame, self._vtx_size, interpolation=cv2.INTER_LINEAR)
+            if self._vtx_proc.stdin is not None:
+                self._vtx_proc.stdin.write(np.ascontiguousarray(out_frame).tobytes())
+                self._vtx_proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            _safe_print(f"[WARN] VTX ffmpeg pipe error ({exc}); continuing detection without virtual camera stream.")
+            self._stop_vtx_stream()
+            self.vtx_enabled = False
+
+    def _stop_vtx_stream(self) -> None:
+        """Cleanly close ffmpeg stdin and terminate the VTX subprocess."""
+        proc = self._vtx_proc
+        self._vtx_proc = None
+        self._vtx_size = None
+        if proc is None:
+            return
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+
     def shutdown(self):
         self._shutting_down = True
         _safe_print("\n" + "=" * 78)
@@ -897,7 +1017,8 @@ class PiScoutPipeline:
                 except Exception as exc:
                     _safe_print(f"[WARN] Failed exporting final survivors: {exc}")
 
-        # 3. Stop camera, MAVLink reader, and any OpenCV GUI windows
+        # 3. Stop VTX virtual camera pipe, camera, MAVLink reader, and any OpenCV GUI windows
+        self._stop_vtx_stream()
         if self.camera:
             try:
                 self.camera.stop()
