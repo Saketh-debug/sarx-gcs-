@@ -46,6 +46,10 @@ GEO_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "geotag_vid_detection")
 if GEO_DIR not in sys.path:
     sys.path.insert(0, GEO_DIR)
 
+from kml_coverage import (  # noqa: E402
+    filter_targets_by_boundary,
+    parse_kml_boundary_with_kind,
+)
 from saketh_servo import (  # noqa: E402
     MavClient,
     Waypoint,
@@ -1079,6 +1083,49 @@ def hover_and_drop_servo(
     return True, guided_lost, final_pwm
 
 
+def _resolve_kml_file(kml_path: str) -> str:
+    """Resolve a KML filename against CWD and pi_scripts/."""
+    src = kml_path.strip()
+    if not os.path.isabs(src) and not os.path.exists(src):
+        candidate = os.path.join(SCRIPT_DIR, src)
+        if os.path.exists(candidate):
+            return candidate
+    return src
+
+
+def apply_boundary_filter(
+    targets: List[Dict[str, Any]],
+    boundary_kml: Optional[str],
+) -> List[Dict[str, Any]]:
+    """Drop targets that lie strictly outside --boundary-kml polygon (0 m margin)."""
+    if not boundary_kml or not str(boundary_kml).strip():
+        return targets
+    path = _resolve_kml_file(str(boundary_kml))
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Boundary KML not found: {boundary_kml}")
+    raw_pts, is_poly = parse_kml_boundary_with_kind(path)
+    if len(raw_pts) < 3:
+        print(
+            f"[boundary] '{os.path.basename(path)}' has <3 vertices; "
+            "skipping polygon filter."
+        )
+        return targets
+    inside, outside = filter_targets_by_boundary(
+        targets, raw_pts, is_ordered_polygon=is_poly
+    )
+    for t in outside:
+        print(
+            f"[boundary] SKIP Target #{t['id']} ({t['lat']:.7f}, {t['lon']:.7f}) "
+            f"— outside {os.path.basename(path)}"
+        )
+    if outside:
+        print(
+            f"[boundary] Kept {len(inside)}/{len(targets)} target(s) inside "
+            f"{os.path.basename(path)} (dropped {len(outside)} outside)."
+        )
+    return inside
+
+
 def run_mission(args: argparse.Namespace) -> int:
     try:
         all_channels = parse_servo_channels(args.servo_channels, allow_empty=False)
@@ -1108,6 +1155,18 @@ def run_mission(args: argparse.Namespace) -> int:
     if not targets:
         print("[error] Target list is empty. Upload or assign survivor coordinates first.")
         return 1
+
+    if getattr(args, "boundary_kml", None):
+        try:
+            targets = apply_boundary_filter(targets, args.boundary_kml)
+        except Exception as exc:
+            print(f"[error] Failed applying boundary KML '{args.boundary_kml}': {exc}")
+            return 1
+        if not targets:
+            print(
+                f"[error] No targets remain inside boundary '{args.boundary_kml}'. Aborting."
+            )
+            return 1
 
     launch_pt: Optional[Tuple[float, float]] = parse_lat_lon(args.launch) if args.launch else None
     land_pt: Optional[Tuple[float, float]] = parse_lat_lon(args.land) if args.land else None
@@ -1673,6 +1732,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Payload Delivery Drone with Head-Centering + Servo Drop")
     p.add_argument("--targets", default="staged_targets.json", help="Path to survivor targets JSON or KML")
     p.add_argument("--kml", default=None, help="Optional fallback KML path for targets")
+    p.add_argument("--boundary-kml", default=None, help="Boundary KML polygon; strictly drops targets outside")
     p.add_argument("--alt", type=float, default=12.0, help="Cruise transit altitude in meters (default 12)")
     p.add_argument("--drop-alt", type=float, default=6.0, help="Delivery altitude in meters (0 = same as --alt)")
     p.add_argument("--launch", default=None, help="Optional launch coordinate 'lat,lon'")

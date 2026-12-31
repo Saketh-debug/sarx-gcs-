@@ -315,6 +315,76 @@ def _point_in_polygon(
     return inside
 
 
+def prepare_boundary_polygon(
+    raw_pts: List[Tuple[float, float]],
+    is_ordered_polygon: bool = False,
+) -> Optional[Tuple[float, float, float, float, List[Tuple[float, float]]]]:
+    """Build a local-meter CCW simple polygon from >=3 (lat, lon) boundary vertices.
+
+    Returns (lat0, lon0, m_per_deg_lat, m_per_deg_lon, poly_xy), or None if fewer
+    than 3 vertices are provided.
+    """
+    if len(raw_pts) < 3:
+        return None
+    lat0 = sum(p[0] for p in raw_pts) / len(raw_pts)
+    lon0 = sum(p[1] for p in raw_pts) / len(raw_pts)
+    m_lat, m_lon = _meters_per_deg(lat0)
+    raw_xy = [((lon - lon0) * m_lon, (lat - lat0) * m_lat) for lat, lon in raw_pts]
+    if is_ordered_polygon or _is_simple_polygon(raw_xy):
+        poly_xy = _ensure_ccw(raw_xy)
+    else:
+        poly_xy = order_polygon_ccw(raw_xy)
+    if polygon_area_m2(poly_xy) < 1e-3:
+        return None
+    return lat0, lon0, m_lat, m_lon, poly_xy
+
+
+def is_point_in_boundary_latlon(
+    lat: float,
+    lon: float,
+    boundary_latlon: List[Tuple[float, float]],
+    is_ordered_polygon: bool = True,
+    tol_m: float = 1e-6,
+) -> bool:
+    """Strictly check whether (lat, lon) lies inside or on the boundary polygon.
+
+    When fewer than 3 vertices are supplied (no closed polygon), returns True so
+    ordered line KMLs do not falsely reject points.
+    """
+    prepared = prepare_boundary_polygon(boundary_latlon, is_ordered_polygon=is_ordered_polygon)
+    if prepared is None:
+        return True
+    lat0, lon0, m_lat, m_lon, poly_xy = prepared
+    px = (float(lon) - lon0) * m_lon
+    py = (float(lat) - lat0) * m_lat
+    return _point_in_polygon((px, py), poly_xy, tol=tol_m)
+
+
+def filter_targets_by_boundary(
+    targets: List[dict],
+    boundary_latlon: List[Tuple[float, float]],
+    is_ordered_polygon: bool = True,
+    tol_m: float = 1e-6,
+) -> Tuple[List[dict], List[dict]]:
+    """Split targets into (inside, outside) using a strict boundary polygon check."""
+    prepared = prepare_boundary_polygon(boundary_latlon, is_ordered_polygon=is_ordered_polygon)
+    if prepared is None:
+        return list(targets), []
+    lat0, lon0, m_lat, m_lon, poly_xy = prepared
+    inside: List[dict] = []
+    outside: List[dict] = []
+    for t in targets:
+        lat = float(t.get("lat", t.get("latitude")))
+        lon = float(t.get("lon", t.get("longitude")))
+        px = (lon - lon0) * m_lon
+        py = (lat - lat0) * m_lat
+        if _point_in_polygon((px, py), poly_xy, tol=tol_m):
+            inside.append(t)
+        else:
+            outside.append(t)
+    return inside, outside
+
+
 def _segment_inside_polygon(
     a: Tuple[float, float],
     b: Tuple[float, float],

@@ -179,6 +179,10 @@ class PiScoutPipeline:
                 "staged_targets.json",
             )
         )
+        self._staged_targets_mtime_ns: Optional[int] = None
+        self._staged_targets_existed_at_start: bool = False
+        self._staged_targets_written_by_scout: bool = False
+        self._staged_targets_locked_external: bool = False
         self.video_out_path = ""
         self.raw_video_out_path = ""
         self._last_export_time = 0.0
@@ -416,6 +420,15 @@ class PiScoutPipeline:
                 flush_interval=self.telemetry_log_flush_interval,
             )
             self._last_export_time = 0.0
+            self._staged_targets_written_by_scout = False
+            self._staged_targets_locked_external = False
+            try:
+                st = os.stat(self.staged_targets_path)
+                self._staged_targets_mtime_ns = st.st_mtime_ns
+                self._staged_targets_existed_at_start = True
+            except OSError:
+                self._staged_targets_mtime_ns = None
+                self._staged_targets_existed_at_start = False
 
             if self.save_video:
                 self.video_writer = self._open_video_writer(self.video_out_path)
@@ -830,22 +843,46 @@ class PiScoutPipeline:
                 ])
         os.replace(temp_csv, self.live_csv_path)
 
-        # Save staged_targets.json in the format expected by payload_delivery.py
-        if self.staged_targets_path:
-            os.makedirs(os.path.dirname(self.staged_targets_path), exist_ok=True)
-            staged_targets = [
-                {
-                    "id": s.survivor_id,
-                    "lat": round(s.latitude, 7),
-                    "lon": round(s.longitude, 7),
-                }
-                for s in sorted(survivors, key=lambda s: s.survivor_id)
-            ]
-            temp_staged = self.staged_targets_path + ".tmp"
-            with open(temp_staged, "w", encoding="utf-8") as f:
-                json.dump({"targets": staged_targets}, f, indent=2)
-                f.write("\n")
-            os.replace(temp_staged, self.staged_targets_path)
+        # Save staged_targets.json in the format expected by payload_delivery.py,
+        # unless GCS or another external writer updated it during this session.
+        if self.staged_targets_path and not self._staged_targets_locked_external:
+            external_update = False
+            try:
+                st = os.stat(self.staged_targets_path)
+                if self._staged_targets_written_by_scout or self._staged_targets_existed_at_start:
+                    if st.st_mtime_ns != self._staged_targets_mtime_ns:
+                        external_update = True
+                else:
+                    # File did not exist at session start and scout hasn't written it yet
+                    external_update = True
+            except OSError:
+                pass
+            if external_update:
+                self._staged_targets_locked_external = True
+                _safe_print(
+                    f"[Vision] Preserving {self.staged_targets_path} "
+                    "(updated externally during this session; skipping overwrite)."
+                )
+            else:
+                os.makedirs(os.path.dirname(self.staged_targets_path), exist_ok=True)
+                staged_targets = [
+                    {
+                        "id": s.survivor_id,
+                        "lat": round(s.latitude, 7),
+                        "lon": round(s.longitude, 7),
+                    }
+                    for s in sorted(survivors, key=lambda s: s.survivor_id)
+                ]
+                temp_staged = self.staged_targets_path + ".tmp"
+                with open(temp_staged, "w", encoding="utf-8") as f:
+                    json.dump({"targets": staged_targets}, f, indent=2)
+                    f.write("\n")
+                os.replace(temp_staged, self.staged_targets_path)
+                self._staged_targets_written_by_scout = True
+                try:
+                    self._staged_targets_mtime_ns = os.stat(self.staged_targets_path).st_mtime_ns
+                except OSError:
+                    pass
 
     def _annotate_frame(self, frame, detections, confirmed_geotags, telem, timestamp, survivor_count):
         h, w = frame.shape[:2]

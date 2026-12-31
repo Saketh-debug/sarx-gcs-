@@ -348,7 +348,11 @@ export function BottomWorkspace({
                         <td className="py-1 px-2 text-center font-sans">
                           <span
                             className={`text-[10px] font-semibold ${
-                              s.status === 'Uploaded' ? 'text-emerald-300' : 'text-amber-300'
+                              s.status === 'Uploaded'
+                                ? 'text-emerald-300'
+                                : s.status === 'Out of Bounds'
+                                ? 'text-rose-400'
+                                : 'text-amber-300'
                             }`}
                           >
                             {s.status}

@@ -737,6 +737,9 @@ class TargetsReceiver:
         except Exception as exc:
             return True, False, f"Targets JSON invalid: {exc}"
 
+        if isinstance(obj, dict):
+            obj.setdefault("source", "gcs")
+            obj["updated_at"] = time.time()
         os.makedirs(self.base_dir, exist_ok=True)
         dest = os.path.join(self.base_dir, self.filename)
         tmp = dest + ".tmp"

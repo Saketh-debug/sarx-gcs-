@@ -24,6 +24,7 @@ import {
   fmtSigned,
   nowTimeStr,
 } from './utils/format';
+import { isPointInBoundaryLatLon } from './utils/geometry';
 import { HeaderBar } from './components/HeaderBar';
 import { VisionCard, MissionCard } from './components/ScriptCard';
 import { FlagEditorModal } from './components/FlagEditorModal';
@@ -123,6 +124,7 @@ export default function App() {
   const [tileJob, setTileJob] = useState<TileCacheJob | null>(null);
   const kmlPreviewRef = useRef<KmlPreview | null>(null);
   kmlPreviewRef.current = kmlPreview;
+  const activeBoundaryRef = useRef<{ kml: string; pts: [number, number][] }>({ kml: '', pts: [] });
 
   // Resizable layout state (persisted to localStorage)
   const mainRef = useRef<HTMLElement>(null);
@@ -185,7 +187,17 @@ export default function App() {
   const upsertSurvivor = useCallback(
     (sid: number, lat: number, lon: number, conf: number, fromPi: boolean): boolean => {
       if (fromPi && dismissedIdsRef.current.has(sid)) return false;
-      if (fromPi) piSurvivorIdsRef.current.add(sid);
+      if (fromPi) {
+        const { kml: bKml, pts: bPts } = activeBoundaryRef.current;
+        if (bPts.length >= 3 && !isPointInBoundaryLatLon(lat, lon, bPts)) {
+          dismissedIdsRef.current.add(sid);
+          const msg = `[OUT OF BOUNDS] Ignored Survivor #${String(sid).padStart(2, '0')} (${lat.toFixed(7)}, ${lon.toFixed(7)}) — outside ${bKml}`;
+          setScoutLogs((prev) => [...prev.slice(-499), msg]);
+          setNote(msg);
+          return false;
+        }
+        piSurvivorIdsRef.current.add(sid);
+      }
       setSurvivors((prev) => {
         const existing = prev[sid];
         if (!existing) {
@@ -473,6 +485,44 @@ export default function App() {
   const isScoutSweepSelected = activeMissionScript === 'scout_sweep.py';
   const isScoutSweepRunning = isScoutSweepSelected && missionStatus.running;
   const activeKml = String(missionFlags['--kml'] ?? '').trim();
+  const explicitBoundaryKml = String(
+    (missionFlagsByScript['payload_delivery.py'] ?? {})['--boundary-kml'] ?? ''
+  ).trim();
+  const sweepBoundaryKml = String(
+    (missionFlagsByScript['scout_sweep.py'] ?? {})['--kml'] ?? ''
+  ).trim();
+  const activeBoundaryKml = explicitBoundaryKml || sweepBoundaryKml || activeKml;
+
+  // Keep the active boundary polygon loaded across script switches (e.g. scout_sweep -> payload_delivery)
+  useEffect(() => {
+    if (!activeBoundaryKml || !wsOpen) {
+      activeBoundaryRef.current = { kml: '', pts: [] };
+      return;
+    }
+    if (kmlPreview && kmlPreview.kml === activeBoundaryKml && kmlPreview.boundary.length >= 3) {
+      activeBoundaryRef.current = { kml: activeBoundaryKml, pts: kmlPreview.boundary };
+      return;
+    }
+    let cancelled = false;
+    bridgeApi
+      .previewKml({ kml: activeBoundaryKml, flags: { '--raw-waypoints': true } })
+      .then((res) => {
+        if (!cancelled) {
+          activeBoundaryRef.current = {
+            kml: res.kml,
+            pts: res.boundary.length >= 3 ? res.boundary : [],
+          };
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          activeBoundaryRef.current = { kml: activeBoundaryKml, pts: [] };
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeBoundaryKml, kmlPreview, wsOpen]);
 
   // Fetch KML boundary & planned waypoints whenever Scout Sweep is selected or its planning flags change
   const kmlPlanKey = useMemo(() => {
@@ -701,6 +751,14 @@ export default function App() {
       return;
     }
     const payload: Record<string, unknown> = { ...missionFlags, script: activeMissionScript };
+    if (
+      activeMissionScript === 'payload_delivery.py' &&
+      !String(payload['--boundary-kml'] ?? '').trim() &&
+      activeBoundaryRef.current.pts.length >= 3 &&
+      activeBoundaryRef.current.kml
+    ) {
+      payload['--boundary-kml'] = activeBoundaryRef.current.kml;
+    }
     setNote(`Sending START_MISSION (${activeMissionScript})...`);
     bridgeApi.sendCommand(cmdsRef.current.START_MISSION, payload).catch((err) => setNote(String(err)));
   };
@@ -787,17 +845,50 @@ export default function App() {
   };
 
   const handleUploadTargets = async () => {
-    const targets = survivorList
+    let targets = survivorList
       .filter((s) => s.send)
       .map((s) => ({ id: s.id, lat: s.lat, lon: s.lon }));
     if (!targets.length) {
       setNote('[Targets] No rows marked Send=Yes.');
       return;
     }
+    const { kml: bKml, pts: bPts } = activeBoundaryRef.current;
+    if (bPts.length >= 3) {
+      const kept: typeof targets = [];
+      const dropped: typeof targets = [];
+      for (const t of targets) {
+        if (isPointInBoundaryLatLon(t.lat, t.lon, bPts)) kept.push(t);
+        else dropped.push(t);
+      }
+      if (dropped.length) {
+        const droppedSet = new Set(dropped.map((d) => d.id));
+        const dropIds = dropped.map((d) => `#${d.id}`).join(', ');
+        setSurvivors((prev) => {
+          const next = { ...prev };
+          droppedSet.forEach((id) => {
+            if (next[id]) next[id] = { ...next[id], send: false, status: 'Out of Bounds' };
+          });
+          return next;
+        });
+        setMissionLogs((prev) => [
+          ...prev.slice(-499),
+          `[OUT OF BOUNDS] Dropped ${dropped.length} target(s) (${dropIds}) outside ${bKml}`,
+        ]);
+      }
+      targets = kept;
+      if (!targets.length) {
+        setNote(`[OUT OF BOUNDS] All selected targets lie outside ${bKml}; upload aborted.`);
+        return;
+      }
+    }
     setUploadingTargets(true);
     try {
-      await bridgeApi.uploadTargets(targets);
-      setNote(`Uploading ${targets.length} target(s) → staged_targets.json...`);
+      const res = await bridgeApi.uploadTargets(targets, bKml || undefined);
+      const extra =
+        res.dropped_ids && res.dropped_ids.length
+          ? ` (dropped ${res.dropped_ids.length} outside ${bKml})`
+          : '';
+      setNote(`Uploading ${res.count} target(s) → staged_targets.json...${extra}`);
     } catch (err) {
       setUploadingTargets(false);
       setNote(`[Targets ERR] ${err instanceof Error ? err.message : String(err)}`);

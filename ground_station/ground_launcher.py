@@ -40,7 +40,11 @@ except ImportError:
     Image = None  # type: ignore
     ImageTk = None  # type: ignore
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common"))
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+for _p in (os.path.join(_REPO_ROOT, "common"), os.path.join(_REPO_ROOT, "pi_scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+import kml_coverage  # noqa: E402
 import remote_cmd_codec as rc  # noqa: E402
 from terminal_logger import TerminalSessionLogger  # noqa: E402
 
@@ -1214,6 +1218,8 @@ class GroundLauncherApp:
         self._survivors: Dict[int, Dict[str, Any]] = {}
         self._pi_survivor_ids: set[int] = set()
         self._dismissed_survivor_ids: set[int] = set()
+        self._uploaded_kml_paths: Dict[str, str] = {}
+        self._boundary_cache: Dict[str, Tuple[float, list[Tuple[float, float]], bool]] = {}
         self._last_sync_req: float = 0.0
         self._initial_scout_script: str = rc.DEFAULT_SCOUT_SCRIPT
         self._active_scout_script: str = self._initial_scout_script
@@ -2356,6 +2362,7 @@ class GroundLauncherApp:
         )
         if not path:
             return
+        self._uploaded_kml_paths[os.path.basename(path)] = path
         self.upload_kml_btn.configure(state="disabled")
         self.bridge.upload_kml(path)
 
@@ -2379,6 +2386,73 @@ class GroundLauncherApp:
         self.bridge.send_command(rc.CMD_START_SCOUT, args_dict=payload_args)
 
     # ------------------------------------------------------------------
+    # Active KML Boundary Filtering
+    # ------------------------------------------------------------------
+    def _resolve_local_kml_path(self, name: str) -> Optional[str]:
+        clean = os.path.basename(str(name or "").strip())
+        if not clean:
+            return None
+        cached_path = self._uploaded_kml_paths.get(clean)
+        if cached_path and os.path.isfile(cached_path):
+            return cached_path
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        for d in (
+            os.path.join(script_dir, ".kml_cache"),
+            os.path.join(_REPO_ROOT, "pi_scripts"),
+            _REPO_ROOT,
+        ):
+            candidate = os.path.join(d, clean)
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+
+    def _active_boundary_kml_name(self) -> str:
+        pl_flags = self._mission_flags_by_script.get("payload_delivery.py") or {}
+        explicit = str(pl_flags.get("--boundary-kml", "")).strip()
+        if explicit:
+            return os.path.basename(explicit)
+        sweep_flags = self._mission_flags_by_script.get("scout_sweep.py") or {}
+        sweep_kml = str(sweep_flags.get("--kml", "")).strip()
+        if sweep_kml:
+            return os.path.basename(sweep_kml)
+        cur_kml = str(self._mission_flags.get("--kml", "")).strip()
+        return os.path.basename(cur_kml) if cur_kml else ""
+
+    def _get_active_boundary(self) -> Tuple[str, list[Tuple[float, float]], bool]:
+        """Return (kml_name, raw_pts, is_ordered_polygon) when a >=3-pt polygon is active."""
+        name = self._active_boundary_kml_name()
+        if not name:
+            return "", [], False
+        path = self._resolve_local_kml_path(name)
+        if not path:
+            return name, [], False
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return name, [], False
+        cached = self._boundary_cache.get(path)
+        if cached and cached[0] == mtime:
+            pts, is_poly = cached[1], cached[2]
+        else:
+            try:
+                pts, is_poly = kml_coverage.parse_kml_boundary_with_kind(path)
+            except Exception:
+                return name, [], False
+            self._boundary_cache[path] = (mtime, pts, is_poly)
+        if len(pts) < 3:
+            return name, [], False
+        return name, pts, is_poly
+
+    def _is_inside_active_boundary(self, lat: float, lon: float) -> Tuple[bool, str]:
+        name, pts, is_poly = self._get_active_boundary()
+        if not pts:
+            return True, name
+        inside = kml_coverage.is_point_in_boundary_latlon(
+            lat, lon, pts, is_ordered_polygon=is_poly
+        )
+        return inside, name
+
+    # ------------------------------------------------------------------
     # Single-Drone Survivors / Targets Table Management
     # ------------------------------------------------------------------
     def _upsert_survivor(
@@ -2390,10 +2464,20 @@ class GroundLauncherApp:
         ts_str: str = "",
         from_pi: bool = False,
     ) -> bool:
-        """Add or update a survivor entry. Returns False if ID was dismissed."""
+        """Add or update a survivor entry. Returns False if dismissed or out of bounds."""
         if from_pi and sid in self._dismissed_survivor_ids:
             return False
         if from_pi:
+            inside, bname = self._is_inside_active_boundary(float(lat), float(lon))
+            if not inside:
+                self._dismissed_survivor_ids.add(sid)
+                msg = (
+                    f"[OUT OF BOUNDS] Ignored Survivor #{sid:02d} "
+                    f"({float(lat):.7f}, {float(lon):.7f}) — outside {bname}"
+                )
+                self._append_widget(self.scout_log_text, msg)
+                self._set_note(msg)
+                return False
             self._pi_survivor_ids.add(sid)
         existing = self._survivors.get(sid)
         if existing is None:
@@ -2521,6 +2605,32 @@ class GroundLauncherApp:
                 parent=self.root,
             )
             return
+        bname, bpts, b_is_poly = self._get_active_boundary()
+        if bpts:
+            kept, dropped = kml_coverage.filter_targets_by_boundary(
+                targets, bpts, is_ordered_polygon=b_is_poly
+            )
+            if dropped:
+                drop_ids = ", ".join(f"#{t['id']}" for t in dropped)
+                self._append_widget(
+                    self.mission_log_text,
+                    f"[OUT OF BOUNDS] Dropped {len(dropped)} target(s) ({drop_ids}) outside {bname}",
+                )
+                for t in dropped:
+                    sid = int(t["id"])
+                    if sid in self._survivors:
+                        self._survivors[sid]["send"] = False
+                        self._survivors[sid]["status"] = "Out of Bounds"
+                self._refresh_survivor_tree()
+            targets = kept
+            if not targets:
+                messagebox.showwarning(
+                    "All Targets Outside Boundary",
+                    f"All selected target(s) lie outside '{bname}'. Nothing was uploaded.",
+                    parent=self.root,
+                )
+                self._set_note(f"[OUT OF BOUNDS] All selected targets outside {bname}; upload aborted.")
+                return
         self.upload_targets_btn.configure(state="disabled")
         self._set_note(f"Uploading {len(targets)} target(s) -> staged_targets.json...")
         self.bridge.upload_targets(targets)
@@ -2607,6 +2717,11 @@ class GroundLauncherApp:
             self._set_note(f"[{script_name}] --kml is required before starting.")
             return
         payload_args = dict(self._mission_flags)
+        if script_name == "payload_delivery.py" and not str(payload_args.get("--boundary-kml", "")).strip():
+            bname, bpts, _ = self._get_active_boundary()
+            if bname and bpts:
+                payload_args["--boundary-kml"] = bname
+                mission_args = rc.build_flag_args(mission_spec, payload_args)
         payload_args["script"] = script_name
         self._terminal_logger.record_script_start("mission", script_name, mission_args)
         self._set_note(f"Sending START_MISSION ({script_name})...")

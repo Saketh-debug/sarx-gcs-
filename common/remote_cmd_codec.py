@@ -551,6 +551,7 @@ SCOUT_SWEEP_FLAG_SPEC = [
 PAYLOAD_DELIVERY_FLAG_SPEC = [
     ("--targets", "str", True, "staged_targets.json", "Target survivors JSON/KML file"),
     ("--kml", "str", False, "", "Optional fallback KML path for targets"),
+    ("--boundary-kml", "str", False, "", "Boundary KML polygon (drops targets outside)"),
     ("--alt", "float", True, "12.0", "Cruise transit altitude (m)"),
     ("--drop-alt", "float", True, "6.0", "Payload drop altitude (m, 0=same as --alt)"),
     ("--delay", "int", True, "10", "Countdown timer before launch (s)"),
@@ -667,7 +668,7 @@ def build_flag_args(
             text = str(int(text))
         elif kind == "float":
             text = str(float(text))
-        if flag == "--kml" and path_resolver is not None:
+        if flag in ("--kml", "--boundary-kml") and path_resolver is not None:
             text = path_resolver(text)
         out.extend([flag, text])
     return out

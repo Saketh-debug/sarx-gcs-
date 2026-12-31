@@ -1936,6 +1936,13 @@ class GroundBridgeApp:
             }
 
         # Ordered raw waypoints fallback (e.g., 2-point KML or --raw-waypoints)
+        prepared_poly = kml_coverage.prepare_boundary_polygon(raw_pts, is_ordered_polygon=is_polygon)
+        ordered_boundary: List[List[float]] = []
+        if prepared_poly is not None:
+            lat0, lon0, m_lat, m_lon, poly_xy = prepared_poly
+            ordered_boundary = [
+                [lat0 + y / m_lat, lon0 + x / m_lon] for x, y in poly_xy
+            ]
         total_dist = sum(
             haversine_m(raw_pts[i - 1][0], raw_pts[i - 1][1], raw_pts[i][0], raw_pts[i][1])
             for i in range(1, len(raw_pts))
@@ -1944,7 +1951,7 @@ class GroundBridgeApp:
             "kml": os.path.basename(path),
             "is_grid": False,
             "is_polygon": bool(is_polygon),
-            "boundary": [[lat, lon] for lat, lon in raw_pts] if len(raw_pts) >= 3 else [],
+            "boundary": ordered_boundary,
             "waypoints": [[lat, lon] for lat, lon in raw_pts],
             "area_m2": 0.0,
             "sweep_angle_deg": 0.0,
@@ -2248,8 +2255,34 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 targets = body.get("targets") or []
                 if not isinstance(targets, list) or not targets:
                     raise ValueError("targets must be a non-empty list")
+                boundary_kml = str(body.get("boundary_kml") or "").strip()
+                dropped_ids: List[int] = []
+                if boundary_kml:
+                    bpath = APP.resolve_kml_path(boundary_kml)
+                    if bpath:
+                        bpts, b_is_poly = kml_coverage.parse_kml_boundary_with_kind(bpath)
+                        if len(bpts) >= 3:
+                            targets, dropped = kml_coverage.filter_targets_by_boundary(
+                                targets, bpts, is_ordered_polygon=b_is_poly
+                            )
+                            dropped_ids = [int(t.get("id", -1)) for t in dropped]
+                            if dropped_ids:
+                                APP.logger.record_system(
+                                    "OUT OF BOUNDS",
+                                    f"Dropped {len(dropped_ids)} target(s) {dropped_ids} outside {os.path.basename(bpath)}",
+                                )
+                            if not targets:
+                                self._send_json(
+                                    400,
+                                    {
+                                        "ok": False,
+                                        "error": f"All targets lie outside boundary '{os.path.basename(bpath)}'",
+                                        "dropped_ids": dropped_ids,
+                                    },
+                                )
+                                return
                 APP.bridge.upload_targets(targets)
-                self._send_json(200, {"ok": True, "count": len(targets)})
+                self._send_json(200, {"ok": True, "count": len(targets), "dropped_ids": dropped_ids})
                 return
 
             if path == "/api/video/scan":

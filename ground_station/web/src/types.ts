@@ -175,7 +175,7 @@ export interface SurvivorEntry {
   conf: number;
   time: string;
   send: boolean;
-  status: 'Marked' | 'Uploaded';
+  status: 'Marked' | 'Uploaded' | 'Out of Bounds';
   inCenter?: boolean;
   fromPi?: boolean;
 }

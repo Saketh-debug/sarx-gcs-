@@ -114,10 +114,10 @@ export const bridgeApi = {
     });
   },
 
-  uploadTargets(targets: { id: number; lat: number; lon: number }[]) {
-    return request<{ ok: boolean; count: number }>('/api/targets/upload', {
+  uploadTargets(targets: { id: number; lat: number; lon: number }[], boundary_kml?: string) {
+    return request<{ ok: boolean; count: number; dropped_ids?: number[] }>('/api/targets/upload', {
       method: 'POST',
-      body: JSON.stringify({ targets }),
+      body: JSON.stringify(boundary_kml ? { targets, boundary_kml } : { targets }),
     });
   },
 
