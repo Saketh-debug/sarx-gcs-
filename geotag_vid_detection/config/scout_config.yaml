@@ -164,5 +164,15 @@ output:
   video_filename: ""
   video_codec: "mp4v"
   video_extension: ".mp4"
+
+# Virtual V4L2 loopback stream for VTX / VNC viewing while Picamera2 owns CSI
+# Setup virtual device: sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="NIDAR_VTX" exclusive_caps=1
+# View low-latency VNC: ffplay -f v4l2 -fflags nobuffer -flags low_delay -framedrop /dev/video10
+# View fullscreen VTX: ffplay -f v4l2 -fflags nobuffer -flags low_delay -framedrop -fs /dev/video10
+vtx_stream:
+  enabled: true
+  device: "/dev/video10"
+  fps: 30
+  draw_overlay: true
   update_interval_s: 2.0
   telemetry_log_flush_interval: 10

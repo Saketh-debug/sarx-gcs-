@@ -91,3 +91,22 @@ Outputs are saved into a timestamped subfolder `output/YYYY-MM-DD_HH-MM-SS/`:
 - **`<timestamp>.json`**: Real-time JSON database of unique survivor GPS coordinates.
 - **`<timestamp>.csv`**: Formatted CSV table for ground control & delivery drone handover.
 - **`<timestamp>.mkv`**: Optional recorded video (MJPG in `.mkv`, with `.avi`/`.mp4` fallbacks) showing HUD telemetry and detection boxes.
+
+---
+
+## 7. Virtual Camera Output (`v4l2loopback`) for VTX / VNC
+
+`pi_scout_runner.py` keeps exclusive CSI ownership via `Picamera2` and optionally mirrors live frames (with optional YOLO + GPS overlays) to `/dev/video10` via `ffmpeg` (`vtx_stream` in `config/scout_config.yaml`).
+
+1. Create the `/dev/video10` virtual camera on the Pi:
+   ```bash
+   sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="NIDAR_VTX" exclusive_caps=1
+   ```
+2. View low-latency video in VNC:
+   ```bash
+   ffplay -f v4l2 -fflags nobuffer -flags low_delay -framedrop /dev/video10
+   ```
+3. View fullscreen on the VTX display output:
+   ```bash
+   ffplay -f v4l2 -fflags nobuffer -flags low_delay -framedrop -fs /dev/video10
+   ```
