@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+  <name>bound_cricket</name>
+  <Placemark>
+    <name>WP1</name>
+    <Point>
+      <coordinates>78.36667238,17.51948578,0.00</coordinates>
+    </Point>
+  </Placemark>
+  <Placemark>
+    <name>WP2</name>
+    <Point>
+      <coordinates>78.36646124,17.51953195,0.00</coordinates>
+    </Point>
+  </Placemark>
+  <Placemark>
+    <name>WP3</name>
+    <Point>
+      <coordinates>78.36649390,17.51933523,0.00</coordinates>
+    </Point>
+  </Placemark>
+  <Placemark>
+    <name>WP4</name>
+    <Point>
+      <coordinates>78.36664995,17.51923654,0.00</coordinates>
+    </Point>
+  </Placemark>
+</Document>
+</kml>

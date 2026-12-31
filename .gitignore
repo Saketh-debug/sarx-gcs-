@@ -35,3 +35,9 @@ ground_station/logs/
 .DS_Store
 2026-12-21_07-30-56-20261222T002517Z-1-001/
 2026-12-21_07-35-41-20261222T002518Z-1-001/
+
+# YOLO models
+geotag_vid_detection/models/*yolo*
+geotag_vid_detection/models/*_ncnn_model/
+geotag_vid_detection/models/*.pt
+geotag_vid_detection/models/*.onnx

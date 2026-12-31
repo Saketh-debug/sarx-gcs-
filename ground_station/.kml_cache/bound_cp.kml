@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+  <name>bound_cp</name>
+  <Placemark>
+    <name>WP1</name>
+    <Point>
+      <coordinates>78.36741761,17.52262791,0.00</coordinates>
+    </Point>
+  </Placemark>
+  <Placemark>
+    <name>WP2</name>
+    <Point>
+      <coordinates>78.36730243,17.52239780,0.00</coordinates>
+    </Point>
+  </Placemark>
+  <Placemark>
+    <name>WP3</name>
+    <Point>
+      <coordinates>78.36735533,17.52216721,0.00</coordinates>
+    </Point>
+  </Placemark>
+  <Placemark>
+    <name>WP4</name>
+    <Point>
+      <coordinates>78.36746157,17.52227225,0.00</coordinates>
+    </Point>
+  </Placemark>
+</Document>
+</kml>

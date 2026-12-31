@@ -161,6 +161,8 @@ export default function App() {
   // Refs for callbacks
   const activeScoutRef = useRef(activeScoutScript);
   activeScoutRef.current = activeScoutScript;
+  const activeMissionRef = useRef(activeMissionScript);
+  activeMissionRef.current = activeMissionScript;
   const connectedRef = useRef(connected);
   connectedRef.current = connected;
   const demoRef = useRef<DemoSimulator | null>(null);
@@ -341,19 +343,21 @@ export default function App() {
             udp_tx: ev.udp_tx,
           });
           break;
-        case 'kml_done':
+        case 'kml_done': {
           setUploadingKml(false);
           if (ev.ok) {
+            const currentMission = activeMissionRef.current;
             setKmlFiles((prev) => Array.from(new Set([...prev, ev.filename])).sort());
             setMissionFlagsByScript((prev) => ({
               ...prev,
-              [activeMissionScript]: { ...(prev[activeMissionScript] ?? {}), '--kml': ev.filename },
+              [currentMission]: { ...(prev[currentMission] ?? {}), '--kml': ev.filename },
             }));
             setNote(`[KML OK] ${ev.note}`);
           } else {
             setNote(`[KML ERR] ${ev.note}`);
           }
           break;
+        }
         case 'targets_done':
           setUploadingTargets(false);
           if (ev.ok) {
@@ -400,7 +404,7 @@ export default function App() {
           break;
       }
     },
-    [upsertSurvivor, activeMissionScript]
+    [upsertSurvivor]
   );
 
   // Bootstrap from bridge_server.py + connect WS
